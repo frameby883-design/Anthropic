@@ -6,11 +6,12 @@ import subprocess
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 from .captions import write_ass
 from .config import ClipSettings
 from .ingest import probe
-from .reframe import FaceDetector, crop_geometry, track_centres
+from .reframe import FaceDetector, LayoutPlan, crop_geometry, plan_layout
 from .transcribe import Word
 
 
@@ -34,14 +35,15 @@ def render_clip(source: Path, start: float, end: float, words: list[Word],
     src_w, src_h, fps = info["width"], info["height"], info["fps"]
     crop_w, crop_h = crop_geometry(src_w, src_h, settings.width, settings.height)
 
+    plan: LayoutPlan | None = None
     if settings.reframe and crop_w < src_w:
-        centres = track_centres(segment, fps, src_w, crop_w, detector or FaceDetector())
-    else:
-        centres = None
+        plan = plan_layout(segment, fps, src_w, src_h, crop_w, settings.width, settings.height,
+                           detector or FaceDetector(), settings.layout)
 
     ass_name = f"{name}.ass"
     if settings.captions:
-        write_ass(out_dir / ass_name, words, start, end, settings)
+        write_ass(out_dir / ass_name, words, start, end, settings,
+                  plan.split_at(fps) if plan is not None else None)
 
     out_name = f"{name}.mp4"
     cmd = [
@@ -67,16 +69,17 @@ def render_clip(source: Path, start: float, end: float, words: list[Word],
             ok, frame = cap.read()
             if not ok:
                 break
-            if centres is not None:
-                cx = centres[min(k, len(centres) - 1)]
-                x0 = int(round(cx - crop_w / 2))
+            if plan is not None:
+                j = min(k, len(plan.cam) - 1)
+                if plan.split[j]:
+                    out = _split_frame(frame, plan, j, settings.width, settings.height)
+                else:
+                    out = _window(frame, plan.cam[j], src_h / 2, crop_w, crop_h,
+                                  settings.width, settings.height)
             else:
-                x0 = (src_w - crop_w) // 2
-            x0 = max(0, min(src_w - crop_w, x0))
-            crop = frame[y0:y0 + crop_h, x0:x0 + crop_w]
-            crop = cv2.resize(crop, (settings.width, settings.height),
-                              interpolation=cv2.INTER_LANCZOS4 if crop_w < settings.width else cv2.INTER_AREA)
-            proc.stdin.write(crop.tobytes())
+                out = _window(frame, src_w / 2, y0 + crop_h / 2, crop_w, crop_h,
+                              settings.width, settings.height)
+            proc.stdin.write(out.tobytes())
             k += 1
     finally:
         cap.release()
@@ -93,4 +96,27 @@ def render_clip(source: Path, start: float, end: float, words: list[Word],
     )
     segment.unlink(missing_ok=True)
     return {"video": out_name, "thumbnail": thumb.name if thumb.exists() else None,
-            "subtitles": ass_name if settings.captions else None}
+            "subtitles": ass_name if settings.captions else None,
+            "layout": plan.kind if plan is not None else "single"}
+
+
+def _window(frame, cx: float, cy: float, w: int, h: int, out_w: int, out_h: int):
+    """Crop a w x h window centred near (cx, cy), kept inside the frame, scaled to out_w x out_h."""
+    fh, fw = frame.shape[:2]
+    x0 = max(0, min(fw - w, int(round(cx - w / 2))))
+    y0 = max(0, min(fh - h, int(round(cy - h / 2))))
+    crop = frame[y0:y0 + h, x0:x0 + w]
+    interp = cv2.INTER_LANCZOS4 if w < out_w else cv2.INTER_AREA
+    return cv2.resize(crop, (out_w, out_h), interpolation=interp)
+
+
+def _split_frame(frame, plan: LayoutPlan, j: int, out_w: int, out_h: int):
+    """Two speakers stacked: the left-hand one on top, the right-hand one below."""
+    half = out_h // 2
+    top = _window(frame, plan.top_x[j], plan.top_y[j], plan.half_w, plan.half_h, out_w, half)
+    bottom = _window(frame, plan.bot_x[j], plan.bot_y[j], plan.half_w, plan.half_h,
+                     out_w, out_h - half)
+    stacked = np.vstack([top, bottom])
+    seam = max(4, out_h // 240)
+    stacked[half - seam // 2: half + (seam + 1) // 2] = 0  # thin dark divider
+    return stacked

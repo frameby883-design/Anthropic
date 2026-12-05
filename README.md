@@ -9,6 +9,7 @@ ready for TikTok, YouTube Shorts and Reels, in the spirit of tools like Opus Cli
 2. **Transcribe**: [faster-whisper](https://github.com/SYSTRAN/faster-whisper) runs locally and gives word-level timestamps (it uses a GPU if one is available).
 3. **Pick highlights**: Claude reads the timestamped transcript and returns the best self-contained moments as structured JSON, each with a title, hook, viral score (0-100), reason and hashtags. Clip edges are then snapped to word boundaries, and overlapping clips are dropped.
 4. **Reframe**: OpenCV's YuNet face detector samples about 5 frames per second, and a virtual camera follows the main speaker into a 9:16 crop. A dead zone and easing keep it from jittering. If no face is found, it falls back to a centre crop.
+   **Split screen:** when two people of similar size are on camera and too far apart for one vertical crop, the frame stacks them, left-hand speaker on top and right-hand speaker below, with the captions moved to the seam. The layout can switch within a clip; a 1.5 s majority vote and a 2 s minimum hold stop it from flickering. Use `--layout single` or `--layout split` (or the selector in the web app) to override.
 5. **Captions**: animated word-by-word captions, with the spoken word highlighted, are burned in through an ASS subtitle file.
 6. **Output**: 1080x1920 H.264 MP4s plus thumbnails and a `clips.json` manifest.
 
@@ -45,7 +46,7 @@ Command line:
 python -m clipper "https://www.youtube.com/watch?v=..." -n 5 --min 20 --max 60 --prompt "focus on the funniest moments"
 ```
 
-Run `python -m clipper --help` for every option: Whisper model size, language, font, highlight colour, `--no-reframe` and `--no-captions`.
+Run `python -m clipper --help` for every option: Whisper model size, language, layout, font, highlight colour, `--no-reframe` and `--no-captions`.
 
 Environment variables: `CLIPPER_DATA_DIR`, `CLIPPER_MODELS_DIR`, `CLIPPER_WHISPER_MODEL`, `CLIPPER_CLAUDE_MODEL`.
 
@@ -73,7 +74,7 @@ or API key. Rendering, captions and camera tracking all run for real.
 
 ## Roadmap ideas
 
-- Split-screen layout when two speakers are on camera; active-speaker detection from lip movement or audio diarization
+- Active-speaker detection from lip movement or audio diarization, to cut between speakers instead of always splitting
 - A clip editor in the UI: adjust start and end, edit caption text, choose a style preset
 - Emoji and keyword emphasis in captions, B-roll, and music beds
 - Scheduled publishing to TikTok, YouTube and Instagram

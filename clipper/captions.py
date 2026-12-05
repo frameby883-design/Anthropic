@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Callable
 
 from .config import ClipSettings
 from .transcribe import Word
@@ -43,8 +44,13 @@ def chunk_words(words: list[Word], max_words: int) -> list[list[Word]]:
 
 
 def build_ass(words: list[Word], clip_start: float, clip_end: float,
-              settings: ClipSettings) -> str:
-    """Return ASS subtitle text for the words of one clip (times relative to clip_start)."""
+              settings: ClipSettings,
+              split_at: Callable[[float], bool] | None = None) -> str:
+    """Return ASS subtitle text for the words of one clip (times relative to clip_start).
+
+    `split_at(t)` says whether the frame is split-screen at time t; captions then
+    sit on the seam between the two speakers instead of in the lower third.
+    """
     w, h = settings.width, settings.height
     base = _ass_color(settings.caption_color)
     hi = _ass_color(settings.caption_highlight)
@@ -87,13 +93,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 else:
                     parts.append(text)
             pop = "{\\t(0,80,\\fscx104\\fscy104)\\t(80,160,\\fscx100\\fscy100)}" if wi == 0 else ""
+            pos = f"{{\\an5\\pos({w // 2},{h // 2})}}" if split_at and split_at(start) else ""
             events.append(
-                f"Dialogue: 0,{_ts(start)},{_ts(end)},Caption,,0,0,0,,{pop}{' '.join(parts)}"
+                f"Dialogue: 0,{_ts(start)},{_ts(end)},Caption,,0,0,0,,{pos}{pop}{' '.join(parts)}"
             )
     return header + "\n".join(events) + "\n"
 
 
 def write_ass(path: Path, words: list[Word], clip_start: float, clip_end: float,
-              settings: ClipSettings) -> Path:
-    path.write_text(build_ass(words, clip_start, clip_end, settings), encoding="utf-8")
+              settings: ClipSettings,
+              split_at: Callable[[float], bool] | None = None) -> Path:
+    path.write_text(build_ass(words, clip_start, clip_end, settings, split_at), encoding="utf-8")
     return path

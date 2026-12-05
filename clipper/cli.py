@@ -26,6 +26,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--language", default=None, help="Spoken language code, e.g. en (default: detect)")
     p.add_argument("--prompt", dest="extra_instructions", default="", help="Extra direction for picking clips")
     p.add_argument("--no-reframe", action="store_true", help="Centre crop instead of following faces")
+    p.add_argument("--layout", choices=["auto", "single", "split"], default=d.layout,
+                   help="auto: split the screen when two speakers are far apart (default)")
     p.add_argument("--no-captions", action="store_true")
     p.add_argument("--font", dest="caption_font", default=d.caption_font)
     p.add_argument("--highlight", dest="caption_highlight", default=d.caption_highlight, help="Active-word colour")
@@ -34,7 +36,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = ClipSettings(
         num_clips=a.num_clips, min_duration=a.min_duration, max_duration=a.max_duration,
         whisper_model=a.whisper_model, language=a.language, extra_instructions=a.extra_instructions,
-        reframe=not a.no_reframe, captions=not a.no_captions,
+        reframe=not a.no_reframe, layout=a.layout, captions=not a.no_captions,
         caption_font=a.caption_font, caption_highlight=a.caption_highlight,
     )
     out = a.out or DATA_DIR / "jobs" / hashlib.sha1(a.source.encode()).hexdigest()[:12]
@@ -47,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
     manifest = run(a.source, out, settings, progress)
     print()
     for c in manifest["clips"]:
-        print(f"  {c['score']:>3}  {c['duration']:5.1f}s  {c['title']}\n       {out / c['video']}")
+        print(f"  {c['score']:>3}  {c['duration']:5.1f}s  [{c['layout']}]  {c['title']}\n       {out / c['video']}")
     return 0
 
 

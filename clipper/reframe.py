@@ -3,13 +3,16 @@
 Faces are found with OpenCV's YuNet detector on a few frames per second. The
 camera then follows the main face with a dead zone and easing, so it holds
 still while the speaker moves a little and pans smoothly when they move a lot.
-If no model or no face is available, it falls back to a centre crop.
+When two people are on camera and too far apart for one vertical crop, the
+frame splits: the left-hand speaker on top, the right-hand one below. If no
+model or no face is available, it falls back to a centre crop.
 """
 
 from __future__ import annotations
 
 import logging
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -53,8 +56,8 @@ class FaceDetector:
             if model else None
         )
 
-    def faces(self, frame: np.ndarray) -> list[tuple[float, float, float]]:
-        """Return (centre_x, area, score) for each face, in original-frame pixels."""
+    def faces(self, frame: np.ndarray) -> list[tuple[float, float, float, float]]:
+        """Return (centre_x, centre_y, area, score) for each face, in original-frame pixels."""
         if self.net is None:
             return []
         h, w = frame.shape[:2]
@@ -67,62 +70,54 @@ class FaceDetector:
         out = []
         for f in found:
             x, y, fw, fh, score = f[0], f[1], f[2], f[3], f[-1]
-            out.append(((x + fw / 2) / scale, (fw * fh) / scale**2, float(score)))
+            out.append(((x + fw / 2) / scale, (y + fh / 2) / scale,
+                        (fw * fh) / scale**2, float(score)))
         return out
 
 
-def track_centres(video: Path, fps: float, src_w: int, crop_w: int,
-                  detector: FaceDetector | None) -> np.ndarray:
-    """Per-frame x centre of the crop window for `video`."""
-    cap = cv2.VideoCapture(str(video))
-    n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
-    step = max(1, int(round(fps / SAMPLES_PER_SECOND)))
-    sample_idx: list[int] = []
-    sample_x: list[float] = []
-    prev: float | None = None
-    i = 0
-    while detector is not None and detector.net is not None:
-        ok = cap.grab()
-        if not ok:
-            break
-        if i % step == 0:
-            ok, frame = cap.retrieve()
-            if ok:
-                faces = detector.faces(frame)
-                if faces:
-                    best = max(faces, key=lambda f: f[1] * f[2])
-                    target = best[0]
-                    if prev is not None:
-                        # Stay on the current speaker unless someone else clearly dominates.
-                        near = [f for f in faces if abs(f[0] - prev) < 0.15 * src_w]
-                        if near:
-                            cand = max(near, key=lambda f: f[1] * f[2])
-                            if cand[1] * cand[2] >= 0.6 * best[1] * best[2]:
-                                target = cand[0]
-                    sample_idx.append(i)
-                    sample_x.append(target)
-                    prev = target
-        i += 1
-    cap.release()
-    n_frames = max(n_frames, i)
+@dataclass
+class LayoutPlan:
+    """Per-frame framing for one clip.
 
-    centre = src_w / 2
-    if not sample_x:
-        return np.full(n_frames, centre)
+    In single frames one window of crop_w x crop_h is centred on `cam`. In split
+    frames the output is stacked: the left-hand speaker on top and the right-hand
+    one below, each a half_w x half_h window centred on (top_x, top_y) and
+    (bot_x, bot_y).
+    """
+    split: np.ndarray
+    cam: np.ndarray
+    top_x: np.ndarray
+    top_y: np.ndarray
+    bot_x: np.ndarray
+    bot_y: np.ndarray
+    half_w: int
+    half_h: int
 
-    raw = np.interp(np.arange(n_frames), sample_idx, sample_x)
-    # Median filter (~1.2 s) removes detector jitter and brief false detections.
-    win = max(1, int(fps * 1.2)) | 1
-    pad = win // 2
-    padded = np.pad(raw, pad, mode="edge")
-    med = np.array([np.median(padded[k:k + win]) for k in range(n_frames)])
+    @property
+    def kind(self) -> str:
+        if self.split.all():
+            return "split"
+        return "mixed" if self.split.any() else "single"
 
-    # Virtual camera: dead zone plus easing.
-    dead = 0.06 * crop_w
-    cam = np.empty(n_frames)
+    def split_at(self, fps: float):
+        """A function telling whether time t (seconds into the clip) is split-screen."""
+        return lambda t: bool(self.split[min(max(int(t * fps), 0), len(self.split) - 1)])
+
+
+def _weight(face) -> float:
+    return face[2] * face[3]
+
+
+def _camera(target: np.ndarray, fps: float, dead: float) -> np.ndarray:
+    """Median-filter a target track, then follow it with a dead zone and easing."""
+    n = len(target)
+    win = max(1, int(fps * 1.2)) | 1  # ~1.2 s removes jitter and brief false detections
+    padded = np.pad(target, win // 2, mode="edge")
+    med = np.array([np.median(padded[k:k + win]) for k in range(n)])
+    cam = np.empty(n)
     pos = med[0]
     moving = False
-    for k in range(n_frames):
+    for k in range(n):
         diff = med[k] - pos
         if abs(diff) > dead:
             moving = True
@@ -131,8 +126,131 @@ def track_centres(video: Path, fps: float, src_w: int, crop_w: int,
             if abs(diff) < 2:
                 moving = False
         cam[k] = pos
-    half = crop_w / 2
-    return np.clip(cam, half, src_w - half)
+    return cam
+
+
+def _hold(flags: np.ndarray, min_len: int) -> np.ndarray:
+    """Remove layout runs shorter than min_len frames, so the layout doesn't flicker."""
+    flags = flags.copy()
+    changed = True
+    while changed and len(flags):
+        changed = False
+        edges = np.flatnonzero(np.diff(flags.astype(np.int8))) + 1
+        bounds = [0, *edges.tolist(), len(flags)]
+        runs = [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+        if len(runs) < 2:
+            break
+        # Flip the shortest run that is too short, then look again.
+        a, b = min(runs, key=lambda r: r[1] - r[0])
+        if b - a < min_len:
+            flags[a:b] = not flags[a]
+            changed = True
+    return flags
+
+
+def split_geometry(src_w: int, src_h: int, out_w: int, out_h: int) -> tuple[int, int]:
+    """Size, in source pixels, of each half's window in the split layout."""
+    aspect = out_w / (out_h / 2)
+    half_w = min(src_w * 0.45, src_h * aspect)
+    return int(half_w) & ~1, int(half_w / aspect) & ~1
+
+
+def plan_layout(video: Path, fps: float, src_w: int, src_h: int, crop_w: int,
+                out_w: int, out_h: int, detector: FaceDetector | None,
+                layout: str = "auto") -> LayoutPlan:
+    """Decide, frame by frame, between one speaker in frame and a two-speaker split."""
+    half_w, half_h = split_geometry(src_w, src_h, out_w, out_h)
+    cap = cv2.VideoCapture(str(video))
+    n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
+    step = max(1, int(round(fps / SAMPLES_PER_SECOND)))
+
+    single_idx: list[int] = []
+    single_x: list[float] = []
+    sample_idx: list[int] = []   # every sampled frame
+    sample_split: list[bool] = []
+    pair_idx: list[int] = []
+    pairs: list[tuple[float, float, float, float]] = []  # left x, left y, right x, right y
+    prev: float | None = None
+    i = 0
+    while detector is not None and detector.net is not None:
+        if not cap.grab():
+            break
+        if i % step == 0:
+            ok, frame = cap.retrieve()
+            faces = detector.faces(frame) if ok else []
+            is_split = False
+            if faces:
+                ranked = sorted(faces, key=_weight, reverse=True)
+                best = ranked[0]
+                target = best[0]
+                if prev is not None:
+                    # Stay on the current speaker unless someone else clearly dominates.
+                    near = [f for f in faces if abs(f[0] - prev) < 0.15 * src_w]
+                    if near:
+                        cand = max(near, key=_weight)
+                        if _weight(cand) >= 0.6 * _weight(best):
+                            target = cand[0]
+                single_idx.append(i)
+                single_x.append(target)
+                prev = target
+                # Two people of similar size, too far apart to share one vertical crop.
+                if len(ranked) >= 2 and ranked[1][2] >= 0.35 * best[2]:
+                    a, b = sorted(ranked[:2], key=lambda f: f[0])
+                    if b[0] - a[0] > 0.55 * crop_w:
+                        is_split = True
+                        pair_idx.append(i)
+                        pairs.append((a[0], a[1], b[0], b[1]))
+            sample_idx.append(i)
+            sample_split.append(is_split)
+        i += 1
+    cap.release()
+    n = max(n_frames, i)
+    frames = np.arange(n)
+
+    centre = src_w / 2
+    if single_x:
+        cam = _camera(np.interp(frames, single_idx, single_x), fps, 0.06 * crop_w)
+    else:
+        cam = np.full(n, centre)
+    cam = np.clip(cam, crop_w / 2, src_w - crop_w / 2)
+
+    if layout == "single" or not pairs:
+        split = np.zeros(n, dtype=bool)
+    elif layout == "split":
+        split = np.ones(n, dtype=bool)
+    else:
+        # Each frame takes the decision of the latest sample, then a ~1.5 s
+        # majority vote and a 2 s minimum hold keep the layout steady.
+        nearest = np.searchsorted(sample_idx, frames, side="right") - 1
+        raw = np.asarray(sample_split, dtype=float)[np.clip(nearest, 0, None)]
+        win = max(1, int(fps * 1.5)) | 1
+        padded = np.pad(raw, win // 2, mode="edge")
+        voted = np.convolve(padded, np.ones(win) / win, mode="valid") > 0.5
+        split = _hold(voted, int(fps * 2))
+
+    if pairs:
+        p = np.asarray(pairs)
+        dead = 0.06 * half_w
+        lift = 0.1 * half_h  # put faces a little above the middle of each half
+        tracks = [_camera(np.interp(frames, pair_idx, p[:, k]), fps, dead) for k in range(4)]
+        top_x, top_y, bot_x, bot_y = tracks
+        top_y, bot_y = top_y + lift, bot_y + lift
+    else:
+        top_x = bot_x = cam
+        top_y = bot_y = np.full(n, src_h / 2)
+    clip_x = lambda a: np.clip(a, half_w / 2, src_w - half_w / 2)
+    clip_y = lambda a: np.clip(a, half_h / 2, src_h - half_h / 2)
+    return LayoutPlan(split, cam, clip_x(top_x), clip_y(top_y), clip_x(bot_x), clip_y(bot_y),
+                      half_w, half_h)
+
+
+def track_centres(video: Path, fps: float, src_w: int, crop_w: int,
+                  detector: FaceDetector | None) -> np.ndarray:
+    """Per-frame x centre of a single crop window (no split-screen)."""
+    cap = cv2.VideoCapture(str(video))
+    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1080
+    cap.release()
+    return plan_layout(video, fps, src_w, src_h, crop_w, 1080, 1920, detector, "single").cam
 
 
 def crop_geometry(src_w: int, src_h: int, out_w: int, out_h: int) -> tuple[int, int]:

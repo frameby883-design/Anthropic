@@ -93,12 +93,15 @@ async def create_job(
     prompt: str = Form(""),
     captions: bool = Form(True),
     reframe: bool = Form(True),
+    layout: str = Form("auto"),
     caption_highlight: str = Form("#FFE600"),
 ):
     if not url and not (file and file.filename):
         raise HTTPException(400, "Give a video URL or upload a file")
     if not 1 <= num_clips <= 20 or not 5 <= min_duration < max_duration <= 180:
         raise HTTPException(400, "Check the clip count and lengths")
+    if layout not in ("auto", "single", "split"):
+        raise HTTPException(400, "layout must be auto, single or split")
 
     job_id = uuid.uuid4().hex[:12]
     workdir = JOBS_DIR / job_id
@@ -120,7 +123,7 @@ async def create_job(
 
     settings = ClipSettings(
         num_clips=num_clips, min_duration=min_duration, max_duration=max_duration,
-        extra_instructions=prompt, captions=captions, reframe=reframe,
+        extra_instructions=prompt, captions=captions, reframe=reframe, layout=layout,
         caption_highlight=caption_highlight,
     )
     job = {"id": job_id, "source": source, "label": label, "status": "queued",

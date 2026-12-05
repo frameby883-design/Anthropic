@@ -50,6 +50,7 @@ def run(source: str, workdir: Path, settings: ClipSettings,
             **h.to_dict(),
             "duration": round(h.duration, 2),
             "transcript": " ".join(w.text for w in words),
+            "layout": files.pop("layout"),
             **{k: f"clips/{v}" if v else None for k, v in files.items()},
         })
 

@@ -111,7 +111,7 @@ class MovingFace:
     def faces(self, frame):
         self.calls += 1
         x = self.width * (0.25 if self.calls < 20 else 0.75)
-        return [(x, 5000.0, 0.9)]
+        return [(x, 360.0, 5000.0, 0.9)]
 
 
 def test_camera_follows_face_smoothly(video):
@@ -158,3 +158,69 @@ def test_full_pipeline_with_fakes(video, tmp_path, monkeypatch):
     assert stages[-1] == ("Done", 1.0)
     fracs = [f for _, f in stages]
     assert fracs == sorted(fracs)
+
+
+class TwoThenOne:
+    """Fake detector: two speakers far apart for the first `n_two` samples, then just one."""
+    net = True
+
+    def __init__(self, width, n_two=20, flicker=False):
+        self.width, self.n_two, self.flicker, self.calls = width, n_two, flicker, 0
+
+    def faces(self, frame):
+        self.calls += 1
+        left = (self.width * 0.2, 300.0, 6000.0, 0.9)
+        right = (self.width * 0.8, 340.0, 5000.0, 0.9)
+        if self.flicker and self.calls % 2 == 0:
+            return [left]  # second face missed on every other sample
+        return [left, right] if self.calls <= self.n_two else [left]
+
+
+def test_hold_removes_short_runs():
+    flags = np.array([0] * 30 + [1] * 5 + [0] * 30 + [1] * 60, dtype=bool)
+    held = reframe._hold(flags, 20)
+    assert not held[:65].any() and held[65:].all()
+
+
+def test_plan_splits_when_two_speakers_are_far_apart(video):
+    plan = reframe.plan_layout(video, 30.0, 1280, 720, 404, 1080, 1920, TwoThenOne(1280))
+    assert plan.kind == "mixed"
+    assert plan.split[:90].all()          # first ~4 s: both on camera
+    assert not plan.split[-60:].any()     # last 2 s: one speaker
+    # Left speaker on top; windows are clamped to stay inside the frame.
+    assert plan.top_x[60] == plan.half_w / 2 and plan.bot_x[60] == 1280 - plan.half_w / 2
+    assert np.count_nonzero(np.diff(plan.split.astype(int))) == 1  # one clean switch
+
+
+def test_plan_ignores_flicker_and_respects_forced_layouts(video):
+    plan = reframe.plan_layout(video, 30.0, 1280, 720, 404, 1080, 1920,
+                               TwoThenOne(1280, n_two=999, flicker=True))
+    assert np.count_nonzero(np.diff(plan.split.astype(int))) <= 1
+    single = reframe.plan_layout(video, 30.0, 1280, 720, 404, 1080, 1920, TwoThenOne(1280), "single")
+    assert single.kind == "single"
+    forced = reframe.plan_layout(video, 30.0, 1280, 720, 404, 1080, 1920, TwoThenOne(1280), "split")
+    assert forced.kind == "split"
+    alone = reframe.plan_layout(video, 30.0, 1280, 720, 404, 1080, 1920, MovingFace(1280), "split")
+    assert alone.kind == "single"  # never split with only one person on camera
+
+
+def test_split_captions_sit_on_the_seam():
+    words = make_segments()[0].words
+    text = captions.build_ass(words, 0.0, 7.0, ClipSettings(), split_at=lambda t: t < 3.0)
+    events = [l for l in text.splitlines() if l.startswith("Dialogue:")]
+    assert "\\pos(540,960)" in events[0]
+    assert "\\pos(" not in events[-1]
+
+
+def test_render_split_clip(video, tmp_path):
+    s = ClipSettings(width=540, height=960, captions=False)
+    files = render.render_clip(video, 0.0, 6.0, [], tmp_path, "split", s, detector=TwoThenOne(1280))
+    assert files["layout"] == "mixed"
+    frame = tmp_path / "f.png"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", "1", "-i", str(tmp_path / files["video"]),
+                    "-frames:v", "1", str(frame)], check=True)
+    import cv2
+    img = cv2.imread(str(frame))
+    assert img.shape[:2] == (960, 540)
+    assert img[479:481].mean() < 30      # dark divider on the seam
+    assert img[200].mean() > 20 and img[700].mean() > 20

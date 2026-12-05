@@ -31,6 +31,9 @@ class ClipSettings:
     width: int = 1080
     height: int = 1920
     reframe: bool = True  # follow faces; False = plain center crop
+    # "auto" splits the screen when two people are on camera and too far apart
+    # for one crop; "single" never splits; "split" always does when two are found.
+    layout: str = "auto"
 
     # Captions.
     captions: bool = True
