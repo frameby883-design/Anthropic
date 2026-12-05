@@ -1,13 +1,15 @@
-"""Web app: submit a video (upload or URL), watch progress, preview and download clips.
+"""Web app: submit a video (upload or URL), watch progress, preview, edit and download clips.
 
-Jobs run one at a time in a background worker thread; state lives in
-data/jobs/<id>/job.json so it survives a restart.
+Jobs (full runs, and re-renders after a clip is edited) run one at a time in a
+background worker thread; state lives in data/jobs/<id>/job.json so it
+survives a restart.
 """
 
 from __future__ import annotations
 
 import json
 import queue
+import time
 import re
 import shutil
 import threading
@@ -15,20 +17,23 @@ import traceback
 import uuid
 from pathlib import Path
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from pydantic import BaseModel, Field
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import DATA_DIR, LAYOUTS, ClipSettings
 from .styles import PRESETS
+from . import pipeline
 from .pipeline import run
 
 JOBS_DIR = DATA_DIR / "jobs"
 STATIC = Path(__file__).parent / "static"
 ALLOWED_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 
-app = FastAPI(title="Clipper")
-_queue: "queue.Queue[str]" = queue.Queue()
+_queue: "queue.Queue[tuple]" = queue.Queue()  # ("run", job_id) or ("edit", job_id, clip_id, edit)
 _lock = threading.Lock()
 
 
@@ -55,34 +60,76 @@ def _update(job_id: str, **fields) -> None:
         tmp.replace(path)
 
 
+def _set_clip(job_id: str, clip_id: str, **fields) -> None:
+    """Update one clip's entry in job.json (e.g. its rendering flag)."""
+    with _lock:
+        path = _job_path(job_id)
+        job = json.loads(path.read_text())
+        for clip in job["clips"]:
+            if pipeline.clip_id_of(clip) == clip_id:
+                clip.update(fields)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(job, indent=2, ensure_ascii=False))
+        tmp.replace(path)
+
+
+def _run_job(job_id: str) -> None:
+    job = _read(job_id)
+    try:
+        _update(job_id, status="running")
+        manifest = run(
+            job["source"], JOBS_DIR / job_id, ClipSettings.from_dict(job["settings"]),
+            on_progress=lambda msg, frac: _update(job_id, stage=msg, progress=round(frac, 3)),
+        )
+        _update(job_id, status="done", stage="Done", progress=1.0, clips=manifest["clips"])
+    except Exception as exc:
+        traceback.print_exc()
+        _update(job_id, status="error", stage="Failed", error=str(exc))
+
+
+def _edit_clip(job_id: str, clip_id: str, edit: dict) -> None:
+    try:
+        new = pipeline.rerender(JOBS_DIR / job_id, clip_id, **edit)
+        with _lock:
+            path = _job_path(job_id)
+            job = json.loads(path.read_text())
+            job["clips"] = [new if pipeline.clip_id_of(c) == clip_id else c for c in job["clips"]]
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(job, indent=2, ensure_ascii=False))
+            tmp.replace(path)
+    except Exception as exc:
+        traceback.print_exc()
+        _set_clip(job_id, clip_id, rendering=False, edit_error=str(exc))
+
+
 def _worker() -> None:
     while True:
-        job_id = _queue.get()
-        job = _read(job_id)
-        workdir = JOBS_DIR / job_id
+        task = _queue.get()
         try:
-            _update(job_id, status="running")
-            manifest = run(
-                job["source"], workdir, ClipSettings.from_dict(job["settings"]),
-                on_progress=lambda msg, frac: _update(job_id, stage=msg, progress=round(frac, 3)),
-            )
-            _update(job_id, status="done", stage="Done", progress=1.0, clips=manifest["clips"])
-        except Exception as exc:
-            traceback.print_exc()
-            _update(job_id, status="error", stage="Failed", error=str(exc))
+            if task[0] == "run":
+                _run_job(task[1])
+            else:
+                _edit_clip(*task[1:])
         finally:
             _queue.task_done()
 
 
-@app.on_event("startup")
-def _start() -> None:
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    # Re-queue jobs interrupted by a restart.
     for path in sorted(JOBS_DIR.glob("*/job.json")):
         job = json.loads(path.read_text())
         if job.get("status") in ("queued", "running"):
-            _queue.put(job["id"])
+            _queue.put(("run", job["id"]))  # re-queue runs interrupted by a restart
+        for clip in job.get("clips", []):
+            if clip.get("rendering"):  # edits interrupted by a restart: say so
+                _set_clip(job["id"], pipeline.clip_id_of(clip), rendering=False,
+                          edit_error="The server restarted before this edit finished; save it again.")
     threading.Thread(target=_worker, daemon=True).start()
+    yield
+
+
+app = FastAPI(title="Clipper", lifespan=_lifespan)
 
 
 @app.post("/api/jobs")
@@ -142,18 +189,18 @@ async def create_job(
         speaker_colors=speaker_colors,
         show_names=show_names, speaker_names=[n.strip()[:40] for n in names.split(",")][:10] if names.strip() else [],
     )
-    job = {"id": job_id, "source": source, "label": label, "status": "queued",
+    job = {"id": job_id, "created": time.time(), "source": source, "label": label, "status": "queued",
            "stage": "Waiting in queue", "progress": 0.0, "settings": settings.to_dict(),
            "clips": [], "error": None}
     (workdir / "job.json").write_text(json.dumps(job, indent=2))
-    _queue.put(job_id)
+    _queue.put(("run", job_id))
     return job
 
 
 @app.get("/api/jobs")
 def list_jobs():
     jobs = [json.loads(p.read_text()) for p in JOBS_DIR.glob("*/job.json")]
-    return sorted(jobs, key=lambda j: (JOBS_DIR / j["id"] / "job.json").stat().st_mtime, reverse=True)
+    return sorted(jobs, key=lambda j: j.get("created", 0), reverse=True)
 
 
 @app.get("/api/jobs/{job_id}")
@@ -169,6 +216,57 @@ def get_file(job_id: str, path: str):
     if base not in target.parents or not target.is_file():
         raise HTTPException(404)
     return FileResponse(target)
+
+
+class ClipEdit(BaseModel):
+    start: float = Field(ge=0)
+    end: float = Field(gt=0)
+    title: str | None = Field(None, max_length=100)
+    caption_style: str | None = None  # "" = the project's style
+    layout: str | None = None         # "" = the project's layout
+    corrections: dict[str, str] = Field(default_factory=dict)  # word key -> text ("" hides it)
+
+
+def _job_dir_done(job_id: str) -> Path:
+    job = _read(job_id)
+    if job["status"] != "done":
+        raise HTTPException(409, "Clips can be edited once the project has finished")
+    return JOBS_DIR / job_id
+
+
+@app.get("/api/jobs/{job_id}/clips/{clip_id}/editor")
+def clip_editor(job_id: str, clip_id: str):
+    try:
+        return pipeline.editor_data(_job_dir_done(job_id), clip_id)
+    except KeyError:
+        raise HTTPException(404, "No such clip")
+
+
+@app.post("/api/jobs/{job_id}/clips/{clip_id}")
+def edit_clip(job_id: str, clip_id: str, edit: ClipEdit):
+    workdir = _job_dir_done(job_id)
+    manifest = pipeline.load_manifest(workdir)
+    try:
+        pipeline.find_clip(manifest, clip_id)
+    except KeyError:
+        raise HTTPException(404, "No such clip")
+    job_clip = next((c for c in _read(job_id)["clips"] if pipeline.clip_id_of(c) == clip_id), {})
+    if job_clip.get("rendering"):
+        raise HTTPException(409, "This clip is already being re-rendered")
+    length = min(edit.end, manifest["duration"]) - edit.start
+    if not pipeline.MIN_CLIP <= length <= pipeline.MAX_CLIP:
+        raise HTTPException(400, f"A clip must be between {pipeline.MIN_CLIP:.0f} and "
+                                 f"{pipeline.MAX_CLIP:.0f} seconds long")
+    if edit.caption_style and edit.caption_style not in PRESETS:
+        raise HTTPException(400, f"caption_style must be one of {', '.join(PRESETS)}")
+    if edit.layout and edit.layout not in LAYOUTS:
+        raise HTTPException(400, f"layout must be one of {', '.join(LAYOUTS)}")
+    if len(edit.corrections) > 2000 or any(
+            not re.fullmatch(r"\d+\.\d\d", k) or len(v) > 60 for k, v in edit.corrections.items()):
+        raise HTTPException(400, "Each correction needs a word key like 12.34 and at most 60 characters")
+    _set_clip(job_id, clip_id, rendering=True, edit_error=None)
+    _queue.put(("edit", job_id, clip_id, edit.model_dump()))
+    return {"status": "rendering"}
 
 
 @app.get("/api/styles")

@@ -10,11 +10,12 @@ from typing import Callable
 
 from . import ingest
 from .config import ClipSettings
-from .diarize import clip_turns, diarize, label_words
+from .diarize import Turn, clip_turns, diarize, label_words
 from .highlights import find_highlights
 from .reframe import FaceDetector
 from .render import render_clip
-from .transcribe import transcribe, words_between
+from .transcribe import Segment, Word, transcribe, words_between
+from .transcribe import load as load_transcript
 
 log = logging.getLogger(__name__)
 
@@ -69,24 +70,12 @@ def run(source: str, workdir: Path, settings: ClipSettings,
     clips = []
     for i, h in enumerate(highlights, 1):
         report(f"Rendering clip {i} of {len(highlights)}", 0.6 + 0.4 * (i - 1) / len(highlights))
-        words = words_between(segments, h.start, h.end)
-        files = render_clip(video, h.start, h.end, words, workdir / "clips",
-                            f"clip_{i:02d}", settings, detector,
-                            clip_turns(turns, h.start, h.end) if turns else None, names)
-        clips.append({
-            **h.to_dict(),
-            "duration": round(h.duration, 2),
-            "transcript": " ".join(w.text for w in words),
-            "speakers": len({w.speaker for w in words if w.speaker is not None}),
-            "speaker_names": [names[s] for s in sorted({w.speaker for w in words
-                                                        if w.speaker in names})],
-            "layout": files.pop("layout"),
-            "cuts": files.pop("cuts"),
-            **{k: f"clips/{v}" if v else None for k, v in files.items()},
-        })
+        clips.append(_render_one(video, workdir, f"clip_{i:02d}", 0, h.start, h.end,
+                                 h.to_dict(), segments, turns, names, settings, detector))
 
     manifest = {
         "source": source,
+        "video": _relative(video, workdir),
         "duration": info["duration"],
         "created": time.time(),
         "settings": settings.to_dict(),
@@ -97,3 +86,188 @@ def run(source: str, workdir: Path, settings: ClipSettings,
     (workdir / "clips.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
     report("Done", 1.0)
     return manifest
+
+
+# --- Rendering one clip, and re-rendering after an edit -----------------------
+
+CORRECTIONS = "corrections.json"
+MIN_CLIP, MAX_CLIP = 3.0, 180.0
+
+
+def _relative(path: Path, base: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(base.resolve()))
+    except ValueError:
+        return str(path.resolve())
+
+
+def word_key(start: float) -> str:
+    """Stable id of a transcript word: its start time to the hundredth of a second."""
+    return f"{start:.2f}"
+
+
+def apply_corrections(segments: list[Segment], corrections: dict[str, str]) -> list[Segment]:
+    """Copies of `segments` with corrected word text; an empty correction hides the word."""
+    if not corrections:
+        return segments
+    out = []
+    for seg in segments:
+        words = []
+        for w in seg.words:
+            text = corrections.get(word_key(w.start), w.text)
+            if text.strip():
+                words.append(Word(w.start, w.end, text.strip(), w.speaker))
+        out.append(Segment(seg.start, seg.end, " ".join(w.text for w in words), words))
+    return out
+
+
+def _render_one(video: Path, workdir: Path, clip_id: str, version: int, start: float, end: float,
+                meta: dict, segments: list[Segment], turns: list, names: dict[int, str],
+                settings: ClipSettings, detector) -> dict:
+    """Render one clip and return its manifest entry."""
+    words = words_between(segments, start, end)
+    name = clip_id if version == 0 else f"{clip_id}.v{version}"
+    files = render_clip(video, start, end, words, workdir / "clips", name, settings, detector,
+                        clip_turns(turns, start, end) if turns else None, names)
+    speakers = sorted({w.speaker for w in words if w.speaker is not None})
+    return {
+        **meta,
+        "id": clip_id,
+        "version": version,
+        "start": round(start, 2),
+        "end": round(end, 2),
+        "duration": round(end - start, 2),
+        "transcript": " ".join(w.text for w in words),
+        "speakers": len(speakers),
+        "speaker_names": [names[s] for s in speakers if s in names],
+        "layout": files.pop("layout"),
+        "cuts": files.pop("cuts"),
+        **{k: f"clips/{v}" if v else None for k, v in files.items()},
+    }
+
+
+def load_manifest(workdir: Path) -> dict:
+    return json.loads((workdir / "clips.json").read_text())
+
+
+def _save_manifest(workdir: Path, manifest: dict) -> None:
+    tmp = workdir / "clips.json.tmp"
+    tmp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
+    tmp.replace(workdir / "clips.json")
+
+
+def clip_id_of(clip: dict) -> str:
+    """Manifests from before editing existed have no id: derive it from the file name."""
+    return clip.get("id") or Path(clip["video"]).name.split(".")[0]
+
+
+def find_clip(manifest: dict, clip_id: str) -> dict:
+    for clip in manifest["clips"]:
+        if clip_id_of(clip) == clip_id:
+            return clip
+    raise KeyError(clip_id)
+
+
+def source_video(workdir: Path, manifest: dict) -> Path:
+    if manifest.get("video"):
+        path = Path(manifest["video"])
+        return path if path.is_absolute() else workdir / path
+    for pattern in ("source.*", "upload.*"):  # manifests from before "video" was recorded
+        found = sorted(workdir.glob(pattern))
+        if found:
+            return found[0]
+    return Path(manifest["source"])
+
+
+def load_corrections(workdir: Path) -> dict[str, str]:
+    path = workdir / CORRECTIONS
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def _speech(workdir: Path, manifest: dict) -> tuple[list[Segment], list]:
+    """The transcript with speaker labels and the user's corrections, and the speaker turns."""
+    segments = load_transcript(workdir / "transcript.json")
+    turns = []
+    if (workdir / "diarization.json").exists():
+        turns = [Turn(**t) for t in json.loads((workdir / "diarization.json").read_text())]
+        label_words(segments, turns)
+    return apply_corrections(segments, load_corrections(workdir)), turns
+
+
+def editor_data(workdir: Path, clip_id: str, pad: float = 60.0) -> dict:
+    """What the clip editor shows: the clip, and the transcript around it."""
+    manifest = load_manifest(workdir)
+    clip = find_clip(manifest, clip_id)
+    raw = load_transcript(workdir / "transcript.json")
+    corrections = load_corrections(workdir)
+    turns = []
+    if (workdir / "diarization.json").exists():
+        turns = [Turn(**t) for t in json.loads((workdir / "diarization.json").read_text())]
+        label_words(raw, turns)
+    lo, hi = clip["start"] - pad, clip["end"] + pad
+    words = [
+        {"key": word_key(w.start), "start": w.start, "end": w.end, "speaker": w.speaker,
+         "original": w.text, "text": corrections.get(word_key(w.start), w.text)}
+        for seg in raw for w in seg.words if w.end > lo and w.start < hi
+    ]
+    return {
+        "clip": clip,
+        "video": _relative(source_video(workdir, manifest), workdir),
+        "duration": manifest["duration"],
+        "words": words,
+        "speaker_names": manifest.get("speaker_names", {}),
+    }
+
+
+def rerender(workdir: Path, clip_id: str, start: float, end: float, *, title: str | None = None,
+             caption_style: str | None = None, layout: str | None = None,
+             corrections: dict[str, str] | None = None) -> dict:
+    """Re-render one clip after an edit and update the manifest. Returns the new clip entry.
+
+    Corrections are saved for the whole video, so they also apply to clips
+    rendered later. caption_style and layout override the project's settings
+    for this clip only ("" goes back to the project's).
+    """
+    manifest = load_manifest(workdir)
+    clip = find_clip(manifest, clip_id)
+    duration = manifest["duration"]
+    start, end = max(0.0, float(start)), min(duration, float(end))
+    if not MIN_CLIP <= end - start <= MAX_CLIP:
+        raise ValueError(f"A clip must be between {MIN_CLIP:.0f} and {MAX_CLIP:.0f} seconds long")
+
+    if corrections:
+        saved = load_corrections(workdir)
+        saved.update(corrections)
+        (workdir / CORRECTIONS).write_text(json.dumps(saved, indent=2, ensure_ascii=False))
+
+    settings = ClipSettings.from_dict(manifest["settings"])
+    if caption_style is not None:
+        clip["caption_style"] = caption_style or None
+    if layout is not None:
+        clip["layout_mode"] = layout or None
+    if clip.get("caption_style"):
+        settings.caption_style = clip["caption_style"]
+    if clip.get("layout_mode"):
+        settings.layout = clip["layout_mode"]
+
+    segments, turns = _speech(workdir, manifest)
+    names = {int(k[1:]) - 1: v for k, v in manifest.get("speaker_names", {}).items()}
+    keep = ("title", "hook", "score", "reason", "hashtags", "caption_style", "layout_mode")
+    meta = {k: clip[k] for k in keep if k in clip}
+    if title is not None and title.strip():
+        meta["title"] = " ".join(title.split())[:100]
+    meta["edited"] = True
+    old_files = [clip.get(k) for k in ("video", "thumbnail", "subtitles")]
+    version = clip.get("version", 0) + 1
+    detector = FaceDetector() if settings.reframe else None
+    new = _render_one(source_video(workdir, manifest), workdir, clip_id, version, start, end,
+                      meta, segments, turns, names, settings, detector)
+
+    # Re-read in case another edit finished meanwhile, then swap this clip in.
+    manifest = load_manifest(workdir)
+    manifest["clips"] = [new if clip_id_of(c) == clip_id else c for c in manifest["clips"]]
+    _save_manifest(workdir, manifest)
+    for rel in old_files:  # new files have new names, so nothing half-written is ever served
+        if rel and rel not in (new.get("video"), new.get("thumbnail"), new.get("subtitles")):
+            (workdir / rel).unlink(missing_ok=True)
+    return new

@@ -13,6 +13,14 @@ ready for TikTok, YouTube Shorts and Reels, in the spirit of tools like Opus Cli
    **Two people on camera:** when they are too far apart for one vertical crop, Clipper works out who is talking. It measures mouth movement from the face detector's mouth-corner landmarks, subtracts head movement, and checks it against speech in the audio. It then cuts to that person, and stacks both (left-hand speaker on top, captions on the seam) when both talk or it can't tell. The voices from diarization are matched to the left and right faces wherever lip movement is clear. After that, the audio decides who is talking, so it keeps working when someone turns away, and overlapping voices split the screen. During silences it stays on the last speaker. A decision needs about 0.6 s of evidence, and the framing holds for at least 2 s, so it doesn't flicker. `--layout` (or the selector in the web app) chooses `auto` (the default), `speaker` (always cut, never split), `split` (always split when two are on camera) or `single` (follow the main face, no speaker detection).
 6. **Captions**: animated word-by-word captions are burned in through an ASS subtitle file. Pick a style preset with `--style` (or in the web app, which shows a preview): `bold` (the default: big uppercase, spoken word in colour), `marker` (spoken word on a block of colour), `karaoke` (words light up as they're said), `minimal` (classic subtitles), `neon` (glowing text) or `word` (one big word at a time). `--font` and `--highlight` override the preset. The presets use the Inter fonts; if a font isn't installed, ffmpeg falls back to a default font. When several people talk, each speaker's highlighted word gets their own colour: speaker 1 uses the style's highlight colour (or `--highlight`), then cyan, pink, green and so on. Colours stay the same across all clips from one video, and a caption line never mixes two speakers. Turn it off with `--no-speaker-colors`. When a speaker's name is known, a name tag in their colour appears for 2.5 s each time they start talking. It sits above the captions, or in that speaker's half of a split screen. Claude reads names from the transcript only when they are clear (someone introduces themselves or is addressed by name), and you can set names yourself with `--names "Dana Reyes,Sam"` (in order of appearance; leave one blank to let Claude find it). Hide the tags with `--no-names`.
 7. **Output**: 1080x1920 H.264 MP4s plus thumbnails and a `clips.json` manifest.
+8. **Edit** (web app): every clip has an **Edit** button that opens the clip editor. It shows the source video and a timeline, plus the transcript around the clip, starting 60 s before it and ending 60 s after. You can:
+   - Trim the clip by dragging the timeline handles, by typing times, with ±½ s nudges or with "Here" (the playhead). You can also click a word and use "Start clip here" or "End clip after this", which snaps to the word.
+   - Preview just the selected range.
+   - Fix a misheard word by double-clicking it. Clearing a word hides it from the captions. Fixes are saved in `corrections.json` and apply to every clip from that video that is rendered later.
+   - Rename the clip.
+   - Give the clip its own caption style or two-speaker layout, different from the project's.
+
+   **Save and re-render** renders only that clip, in the background, under a new versioned file name (`clip_01.v2.mp4`). The old files are deleted once the new ones are ready, so a half-written file is never served. Score, hook and hashtags are kept.
 
 ## Setup
 
@@ -34,7 +42,7 @@ sherpa-onnx releases on GitHub) into `data/models/`.
 
 ## Use it
 
-Web app (upload or paste a link, watch progress, then preview, download and copy captions):
+Web app (upload or paste a link, watch progress, then preview, edit, download and copy captions):
 
 ```bash
 python -m clipper serve
@@ -73,13 +81,12 @@ or API key. `CLIPPER_NETWORK_TESTS=1` also runs a real diarization test, which d
 | `clipper/styles.py` | Caption style presets |
 | `clipper/captions.py` | ASS karaoke-style captions |
 | `clipper/render.py` | Cut, crop, burn captions, encode |
-| `clipper/pipeline.py` | Runs the stages end to end |
-| `clipper/server.py`, `static/index.html` | Web app and job queue |
+| `clipper/pipeline.py` | Runs the stages end to end; re-renders one clip after an edit |
+| `clipper/server.py`, `static/index.html` | Web app, clip editor and job queue |
 
 ## Roadmap ideas
 
-- A clip editor in the web app: adjust start and end, fix caption words
-- A clip editor in the UI: adjust start and end, edit caption text, choose a style preset
+- More editing: split or merge clips, add a clip by hand, undo to an earlier version
 - Emoji and keyword emphasis in captions, B-roll, and music beds
 - Scheduled publishing to TikTok, YouTube and Instagram
 - A GPU worker queue (Redis or Celery) and object storage for multiple users

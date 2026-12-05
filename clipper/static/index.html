@@ -51,6 +51,43 @@
   .preview { margin-top: 8px; background: #2a2e37; border-radius: 8px; padding: 18px 8px; text-align: center;
     font: 800 22px/1.2 Inter, system-ui, sans-serif; color: #fff; text-shadow: 0 2px 0 #000, 0 0 3px #000; }
   .preview span { display: inline-block; transition: all .15s; }
+  .clip { position: relative; }
+  .busy { position: absolute; inset: 0; background: rgba(14,15,19,.78); display: flex; align-items: center;
+    justify-content: center; font-weight: 600; z-index: 2; }
+  .edit-error { color: var(--low); font-size: 12px; }
+  .edited { color: var(--muted); font-size: 11px; border: 1px solid var(--line); border-radius: 999px; padding: 0 6px; }
+  /* Clip editor */
+  #editor { position: fixed; inset: 0; background: rgba(0,0,0,.7); display: none; z-index: 10; overflow: auto; }
+  #editor.open { display: block; }
+  .ed { max-width: 1180px; margin: 32px auto; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 14px; padding: 20px; display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 20px; }
+  @media (max-width: 900px) { .ed { grid-template-columns: 1fr; margin: 0; border-radius: 0; } }
+  .ed header { grid-column: 1 / -1; padding: 0; border: 0; display: flex; justify-content: space-between; align-items: center; }
+  .ed video { width: 100%; background: #000; border-radius: 8px; display: block; max-height: 360px; }
+  .timeline { position: relative; height: 40px; margin: 14px 0 6px; background: #0f1116; border: 1px solid var(--line);
+    border-radius: 6px; cursor: pointer; touch-action: none; }
+  .timeline .range { position: absolute; top: 0; bottom: 0; background: rgba(255,230,0,.18);
+    border-left: 3px solid var(--accent); border-right: 3px solid var(--accent); }
+  .timeline .handle { position: absolute; top: -4px; bottom: -4px; width: 14px; margin-left: -7px; cursor: ew-resize; }
+  .timeline .head { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; pointer-events: none; }
+  .times { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .times .t { display: flex; gap: 4px; align-items: center; }
+  .times input { width: 90px; }
+  .small { padding: 7px 9px; font-size: 12px; background: #23262f; color: var(--text); }
+  .transcript { height: 330px; overflow: auto; background: #0f1116; border: 1px solid var(--line); border-radius: 8px;
+    padding: 12px; line-height: 2; font-size: 15px; }
+  .w { padding: 2px 3px; border-radius: 4px; cursor: pointer; color: #6b7280; }
+  .w.in { color: var(--text); }
+  .w.sel { outline: 2px solid var(--accent); }
+  .w.now { background: rgba(255,230,0,.25); }
+  .w.fixed { text-decoration: underline dotted var(--accent); }
+  .w.hidden { text-decoration: line-through; opacity: .5; }
+  .w input { width: 8em; padding: 2px 4px; font-size: 14px; }
+  .who { display: inline-block; font-size: 11px; font-weight: 700; padding: 0 6px; border-radius: 4px; color: #111; margin-right: 4px; }
+  .wordbar { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; min-height: 30px; align-items: center; font-size: 13px; color: var(--muted); }
+  .ed .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .ed .foot { display: flex; gap: 8px; margin-top: 14px; }
+  .ed .foot button { flex: 1; padding: 11px; }
   .actions { display: flex; gap: 8px; margin-top: auto; padding-top: 8px; }
   .actions a, .actions button { flex: 1; text-align: center; padding: 8px; font-size: 13px; text-decoration: none;
     background: #23262f; color: var(--text); border-radius: 8px; font-weight: 600; }
@@ -101,6 +138,53 @@
   </section>
   <section id="view"><div class="empty">Add a video to get started. Clips appear here.</div></section>
 </main>
+<div id="editor" role="dialog" aria-modal="true" aria-labelledby="ed-title">
+  <div class="ed">
+    <header><h2 id="ed-title" style="margin:0">Edit clip</h2><button class="small" id="ed-close">Close</button></header>
+    <section>
+      <video id="ed-video" controls playsinline preload="auto"></video>
+      <div class="timeline" id="ed-tl">
+        <div class="range" id="ed-range"></div>
+        <div class="handle" id="ed-h0"></div><div class="handle" id="ed-h1"></div>
+        <div class="head" id="ed-head"></div>
+      </div>
+      <div class="times">
+        <div><label>Start (s)</label><div class="t">
+          <button class="small" data-nudge="start" data-d="-0.5">−½</button>
+          <input id="ed-start" type="number" step="0.05" min="0">
+          <button class="small" data-nudge="start" data-d="0.5">+½</button>
+          <button class="small" data-here="start">Here</button></div></div>
+        <div><label>End (s)</label><div class="t">
+          <button class="small" data-nudge="end" data-d="-0.5">−½</button>
+          <input id="ed-end" type="number" step="0.05" min="0">
+          <button class="small" data-nudge="end" data-d="0.5">+½</button>
+          <button class="small" data-here="end">Here</button></div></div>
+      </div>
+      <div class="wordbar"><span id="ed-len"></span>
+        <button class="small" id="ed-preview">▶ Preview clip</button></div>
+      <label for="ed-name">Title</label>
+      <input id="ed-name" maxlength="100">
+      <div class="row2">
+        <div><label for="ed-style">Caption style</label><select id="ed-style"></select></div>
+        <div><label for="ed-layout">Two-speaker layout</label><select id="ed-layout">
+          <option value="">Same as project</option>
+          <option value="auto">Auto: cut to the speaker, split when both talk</option>
+          <option value="speaker">Always cut to the active speaker</option>
+          <option value="split">Always split screen</option>
+          <option value="single">Follow the main face only</option></select></div>
+      </div>
+    </section>
+    <section>
+      <h2>Transcript</h2>
+      <div class="wordbar" id="ed-wordbar">Click a word to jump to it. Double-click to fix its spelling.</div>
+      <div class="transcript" id="ed-words"></div>
+      <p style="color:var(--muted);font-size:12px">Fixes apply to that word in every clip from this video. Clear a word to hide it from the captions.</p>
+      <div class="foot"><button class="small" id="ed-cancel">Cancel</button>
+        <button class="primary" id="ed-save" style="margin:0">Save and re-render</button></div>
+      <div class="error" id="ed-err"></div>
+    </section>
+  </div>
+</div>
 <script>
 const $ = (s) => document.querySelector(s);
 let current = null, timer = null;
@@ -108,6 +192,7 @@ let current = null, timer = null;
 function esc(s) { const d = document.createElement("div"); d.textContent = s ?? ""; return d.innerHTML; }
 function scoreColor(s) { return s >= 80 ? "var(--good)" : s >= 60 ? "var(--mid)" : "var(--low)"; }
 function fileUrl(job, p) { return `/api/jobs/${job.id}/files/${p}`; }
+function cid(c) { return c.id || c.video.split("/").pop().split(".")[0]; }
 
 $("#form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -143,12 +228,14 @@ async function refresh() {
   const job = jobs.find((j) => j.id === current);
   if (job) render(job);
   clearTimeout(timer);
-  if (jobs.some((j) => j.status === "running" || j.status === "queued")) timer = setTimeout(refresh, 2000);
+  if (jobs.some((j) => j.status === "running" || j.status === "queued" || j.clips.some((c) => c.rendering)))
+    timer = setTimeout(refresh, 2000);
 }
 
 let rendered = null;
 function render(job) {
-  const key = job.id + job.status + job.stage;
+  const key = job.id + job.status + job.stage +
+    job.clips.map((c) => [cid(c), c.version || 0, !!c.rendering, c.edit_error || ""].join(":")).join("|");
   if (rendered === key) return;
   rendered = key;
   if (job.status === "error") {
@@ -161,19 +248,23 @@ function render(job) {
     $("#view").innerHTML = `<div class="status"><h2 style="margin:0">${job.clips.length} clips · ${esc(job.label)}</h2></div>
     <div class="grid">${job.clips.map((c, i) => `
       <article class="clip">
+        ${c.rendering ? '<div class="busy">Re-rendering…</div>' : ""}
         <video src="${fileUrl(job, c.video)}" poster="${c.thumbnail ? fileUrl(job, c.thumbnail) : ""}" controls preload="none" playsinline></video>
         <div class="body">
           <div class="top"><span class="score" style="background:${scoreColor(c.score)}">${c.score}</span>
             <span style="color:var(--muted);font-size:12px">${c.duration.toFixed(0)}s · ${fmt(c.start)}–${fmt(c.end)}${c.layout && c.layout !== "single" ? " · split" : ""}${c.cuts ? ` · ${c.cuts} cuts` : ""}${c.speaker_names?.length ? ` · ${c.speaker_names.map(esc).join(" & ")}` : c.speakers > 1 ? ` · ${c.speakers} speakers` : ""}</span></div>
-          <div class="title">${esc(c.title)}</div>
+          <div class="title">${esc(c.title)} ${c.edited ? '<span class="edited">edited</span>' : ""}</div>
+          ${c.edit_error ? `<div class="edit-error">${esc(c.edit_error)}</div>` : ""}
           <div class="reason">${esc(c.reason)}</div>
           <div class="tags">${c.hashtags.map((h) => "#" + esc(h)).join(" ")}</div>
           <div class="actions">
             <a href="${fileUrl(job, c.video)}" download="${esc(c.title).replace(/[^\w -]/g, "")}.mp4">Download</a>
             <button data-i="${i}" class="copy">Copy caption</button>
+            <button data-i="${i}" class="edit" ${c.rendering ? "disabled" : ""}>Edit</button>
           </div>
         </div>
       </article>`).join("")}</div>`;
+    document.querySelectorAll(".edit").forEach((b) => b.onclick = () => openEditor(job, job.clips[b.dataset.i]));
     document.querySelectorAll(".copy").forEach((b) => b.onclick = () => {
       const c = job.clips[b.dataset.i];
       navigator.clipboard.writeText(`${c.title}\n\n${c.hashtags.map((h) => "#" + h).join(" ")}`);
@@ -182,6 +273,150 @@ function render(job) {
   }
 }
 function fmt(t) { const m = Math.floor(t / 60), s = Math.floor(t % 60); return `${m}:${String(s).padStart(2, "0")}`; }
+// ---- Clip editor ---------------------------------------------------------
+const ed = { job: null, clip: null, words: [], fixes: {}, start: 0, end: 0, lo: 0, hi: 1, sel: -1, stopAt: null };
+const PALETTE = ["#FFE600", "#3DD5FF", "#FF5FA2", "#7CFF6B", "#FF9F1C", "#B98CFF"];
+const round2 = (t) => Math.round(t * 100) / 100;
+
+async function openEditor(job, clip) {
+  const r = await fetch(`/api/jobs/${job.id}/clips/${cid(clip)}/editor`);
+  const data = await r.json();
+  if (!r.ok) { alert(data.detail || "Could not open the editor"); return; }
+  Object.assign(ed, { job, clip: data.clip, words: data.words, fixes: {}, sel: -1, stopAt: null,
+    start: data.clip.start, end: data.clip.end, duration: data.duration, names: data.speaker_names });
+  ed.lo = Math.max(0, Math.min(ed.start - 15, data.words[0]?.start ?? ed.start));
+  ed.hi = Math.min(data.duration, Math.max(ed.end + 15, data.words.at(-1)?.end ?? ed.end));
+  $("#ed-video").src = fileUrl(job, data.video);
+  $("#ed-video").addEventListener("loadedmetadata", () => { $("#ed-video").currentTime = ed.start; }, { once: true });
+  $("#ed-name").value = data.clip.title;
+  $("#ed-style").innerHTML = `<option value="">Same as project</option>` +
+    styles.map((s) => `<option value="${s.id}">${esc(s.label)}</option>`).join("");
+  $("#ed-style").value = data.clip.caption_style || "";
+  $("#ed-layout").value = data.clip.layout_mode || "";
+  $("#ed-err").textContent = "";
+  drawWords(); setRange(ed.start, ed.end);
+  $("#editor").classList.add("open");
+  $("#ed-close").focus();
+}
+function closeEditor() { $("#editor").classList.remove("open"); $("#ed-video").pause(); $("#ed-video").removeAttribute("src"); }
+
+function setRange(start, end) {
+  start = Math.max(0, Math.min(start, ed.duration)); end = Math.max(0, Math.min(end, ed.duration));
+  if (end < start) [start, end] = [end, start];
+  ed.start = round2(start); ed.end = round2(end);
+  // Widen the timeline if the range moved past it.
+  ed.lo = Math.min(ed.lo, Math.max(0, ed.start - 5)); ed.hi = Math.max(ed.hi, Math.min(ed.duration, ed.end + 5));
+  $("#ed-start").value = ed.start; $("#ed-end").value = ed.end;
+  const pct = (t) => ((t - ed.lo) / (ed.hi - ed.lo)) * 100;
+  Object.assign($("#ed-range").style, { left: pct(ed.start) + "%", width: (pct(ed.end) - pct(ed.start)) + "%" });
+  $("#ed-h0").style.left = pct(ed.start) + "%"; $("#ed-h1").style.left = pct(ed.end) + "%";
+  const len = ed.end - ed.start;
+  $("#ed-len").textContent = `${len.toFixed(1)} s` + (len < 3 || len > 180 ? " · must be 3–180 s" : "");
+  $("#ed-len").style.color = len < 3 || len > 180 ? "var(--low)" : "";
+  document.querySelectorAll("#ed-words .w").forEach((el) => {
+    const w = ed.words[el.dataset.i]; el.classList.toggle("in", w.end > ed.start && w.start < ed.end);
+  });
+}
+
+function wordText(w) { return w.key in ed.fixes ? ed.fixes[w.key] : w.text; }
+function drawWords() {
+  let prev, html = "";
+  ed.words.forEach((w, i) => {
+    if (w.speaker !== null && w.speaker !== prev) {
+      const label = ed.names[`S${w.speaker + 1}`] || `S${w.speaker + 1}`;
+      html += `${i ? "<br>" : ""}<span class="who" style="background:${PALETTE[w.speaker % PALETTE.length]}">${esc(label)}</span>`;
+    }
+    prev = w.speaker;
+    const t = wordText(w);
+    const cls = ["w", t !== w.original ? (t ? "fixed" : "hidden") : "", i === ed.sel ? "sel" : ""].join(" ");
+    html += `<span class="${cls}" data-i="${i}" title="${w.start.toFixed(2)} s">${esc(t || w.original)}</span> `;
+  });
+  $("#ed-words").innerHTML = html;
+  setRangeClasses();
+}
+function setRangeClasses() { setRange(ed.start, ed.end); }
+
+function selectWord(i) {
+  ed.sel = i; const w = ed.words[i];
+  document.querySelectorAll("#ed-words .w.sel").forEach((el) => el.classList.remove("sel"));
+  document.querySelector(`#ed-words .w[data-i="${i}"]`)?.classList.add("sel");
+  $("#ed-video").currentTime = w.start;
+  $("#ed-wordbar").innerHTML = `<b style="color:var(--text)">“${esc(wordText(w) || w.original)}”</b>
+    <button class="small" id="ed-wstart">Start clip here</button>
+    <button class="small" id="ed-wend">End clip after this</button>
+    <button class="small" id="ed-wfix">Fix spelling</button>`;
+  $("#ed-wstart").onclick = () => setRange(w.start - 0.15, ed.end);
+  $("#ed-wend").onclick = () => setRange(ed.start, w.end + 0.35);
+  $("#ed-wfix").onclick = () => fixWord(i);
+}
+function fixWord(i) {
+  const w = ed.words[i], el = document.querySelector(`#ed-words .w[data-i="${i}"]`);
+  el.innerHTML = `<input value="${esc(wordText(w))}" maxlength="60" aria-label="Correct this word">`;
+  const input = el.querySelector("input"); input.focus(); input.select();
+  const done = (save) => {
+    if (save) { const v = input.value.trim(); if (v === w.text) delete ed.fixes[w.key]; else ed.fixes[w.key] = v; }
+    drawWords(); selectWord(i);
+  };
+  input.onkeydown = (e) => { if (e.key === "Enter") done(true); if (e.key === "Escape") done(false); e.stopPropagation(); };
+  input.onblur = () => done(true);
+  input.onclick = (e) => e.stopPropagation();
+}
+$("#ed-words").addEventListener("click", (e) => { const el = e.target.closest(".w"); if (el && !e.target.matches("input")) selectWord(+el.dataset.i); });
+$("#ed-words").addEventListener("dblclick", (e) => { const el = e.target.closest(".w"); if (el) fixWord(+el.dataset.i); });
+
+// Playback: playhead, current word, and stopping at the end of a preview.
+$("#ed-video").addEventListener("timeupdate", () => {
+  const t = $("#ed-video").currentTime;
+  $("#ed-head").style.left = ((t - ed.lo) / (ed.hi - ed.lo)) * 100 + "%";
+  document.querySelectorAll("#ed-words .w.now").forEach((el) => el.classList.remove("now"));
+  const i = ed.words.findIndex((w) => w.start <= t && t < w.end);
+  if (i >= 0) document.querySelector(`#ed-words .w[data-i="${i}"]`)?.classList.add("now");
+  if (ed.stopAt !== null && t >= ed.stopAt) { $("#ed-video").pause(); ed.stopAt = null; }
+});
+$("#ed-preview").onclick = () => { const v = $("#ed-video"); v.currentTime = ed.start; ed.stopAt = ed.end; v.play(); };
+
+// Timeline: click to seek, drag the edges to trim.
+function tlTime(e) { const r = $("#ed-tl").getBoundingClientRect(); return ed.lo + Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * (ed.hi - ed.lo); }
+let dragging = null;
+for (const [id, which] of [["#ed-h0", "start"], ["#ed-h1", "end"]]) {
+  $(id).addEventListener("pointerdown", (e) => { dragging = which; $(id).setPointerCapture(e.pointerId); e.stopPropagation(); });
+  $(id).addEventListener("pointermove", (e) => {
+    if (dragging !== which) return;
+    const t = tlTime(e);
+    which === "start" ? setRange(Math.min(t, ed.end - 0.1), ed.end) : setRange(ed.start, Math.max(t, ed.start + 0.1));
+    $("#ed-video").currentTime = t;
+  });
+  $(id).addEventListener("pointerup", () => { dragging = null; });
+}
+$("#ed-tl").addEventListener("click", (e) => { if (!dragging) $("#ed-video").currentTime = tlTime(e); });
+
+$("#ed-start").addEventListener("change", (e) => setRange(+e.target.value, ed.end));
+$("#ed-end").addEventListener("change", (e) => setRange(ed.start, +e.target.value));
+document.querySelectorAll("[data-nudge]").forEach((b) => b.onclick = () => {
+  const d = +b.dataset.d; b.dataset.nudge === "start" ? setRange(ed.start + d, ed.end) : setRange(ed.start, ed.end + d);
+});
+document.querySelectorAll("[data-here]").forEach((b) => b.onclick = () => {
+  const t = $("#ed-video").currentTime; b.dataset.here === "start" ? setRange(t, ed.end) : setRange(ed.start, t);
+});
+$("#ed-close").onclick = closeEditor; $("#ed-cancel").onclick = closeEditor;
+$("#editor").addEventListener("click", (e) => { if (e.target.id === "editor") closeEditor(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("#editor").classList.contains("open")) closeEditor(); });
+
+$("#ed-save").onclick = async () => {
+  $("#ed-err").textContent = "";
+  const body = { start: ed.start, end: ed.end, title: $("#ed-name").value, corrections: ed.fixes,
+                 caption_style: $("#ed-style").value, layout: $("#ed-layout").value };
+  $("#ed-save").disabled = true;
+  try {
+    const r = await fetch(`/api/jobs/${ed.job.id}/clips/${cid(ed.clip)}`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const data = await r.json();
+    if (!r.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Check the start and end times");
+    closeEditor(); rendered = null; await refresh();
+  } catch (err) { $("#ed-err").textContent = err.message; }
+  finally { $("#ed-save").disabled = false; }
+};
+
 // Caption style picker with a rough live preview of each preset.
 let styles = [], hlTouched = false;
 const looks = {

@@ -551,3 +551,124 @@ def test_server_validates_styles(tmp_path, monkeypatch):
         assert r.status_code == 400 and "caption_style" in r.json()["detail"]
         r = c.post("/api/jobs", data={"url": "https://example.com/v", "caption_highlight": "red"})
         assert r.status_code == 400
+
+
+# --- Clip editor ------------------------------------------------------------
+
+def test_apply_corrections_fixes_and_hides_words():
+    segs = make_segments()
+    w = segs[0].words
+    fixed = pipeline.apply_corrections(segs, {pipeline.word_key(w[0].start): "Many",
+                                              pipeline.word_key(w[1].start): ""})
+    assert fixed[0].words[0].text == "Many" and fixed[0].text.startswith("Many think")
+    assert len(fixed[0].words) == len(w) - 1
+    assert segs[0].words[0].text == "Most"  # originals untouched
+
+
+@pytest.fixture
+def finished_job(video, tmp_path, monkeypatch):
+    """A finished run in tmp_path (transcript saved, as the real transcribe step does)."""
+    segs = make_segments()
+    (tmp_path / "transcript.json").write_text(json.dumps([
+        {"start": s.start, "end": s.end, "text": s.text,
+         "words": [{"start": w.start, "end": w.end, "text": w.text} for w in s.words]} for s in segs]))
+    monkeypatch.setattr(pipeline, "transcribe", lambda *a, **k: make_segments())
+    monkeypatch.setattr(pipeline, "find_highlights", lambda segments, dur, settings: Selection([
+        Highlight(0.0, 3.5, "First", "Most people", 81, "Hook", ["a"]),
+        Highlight(3.8, 7.0, "Second", "It is not", 64, "Payoff", ["b"]),
+    ], {}))
+    monkeypatch.setattr(pipeline, "FaceDetector", lambda: MovingFace(1280))
+    s = ClipSettings(width=360, height=640, caption_size=30, diarize=False)
+    pipeline.run(str(video), tmp_path, s)
+    return tmp_path
+
+
+def test_rerender_trims_retitles_and_corrects(finished_job):
+    wd = finished_job
+    old = pipeline.find_clip(pipeline.load_manifest(wd), "clip_01")
+    data = pipeline.editor_data(wd, "clip_01")
+    assert data["clip"]["id"] == "clip_01" and data["words"][0]["original"] == "Most"
+    assert (wd / data["video"]).exists() or Path(data["video"]).exists()
+    key = data["words"][1]["key"]  # "people"
+
+    new = pipeline.rerender(wd, "clip_01", 0.2, 4.0, title="  New   title ",
+                            caption_style="minimal", corrections={key: "folks"})
+    assert new["version"] == 1 and new["edited"] and new["title"] == "New title"
+    assert new["video"].endswith("clip_01.v1.mp4") and (wd / new["video"]).exists()
+    assert not (wd / old["video"]).exists() and not (wd / old["thumbnail"]).exists()
+    assert new["start"] == 0.2 and new["end"] == 4.0 and new["score"] == 81
+    assert new["caption_style"] == "minimal"
+    assert "folks" in new["transcript"] and "people" not in new["transcript"]
+    assert "folks" in (wd / new["subtitles"]).read_text().lower()
+    assert pipeline.find_clip(pipeline.load_manifest(wd), "clip_01")["version"] == 1
+    # Corrections are kept for the whole video, and shown in the editor.
+    assert pipeline.load_corrections(wd) == {key: "folks"}
+    assert pipeline.editor_data(wd, "clip_01")["words"][1]["text"] == "folks"
+    # The style override sticks across edits until cleared with "".
+    again = pipeline.rerender(wd, "clip_01", 0.2, 4.0)
+    assert again["caption_style"] == "minimal" and again["version"] == 2
+    cleared = pipeline.rerender(wd, "clip_01", 0.2, 4.0, caption_style="")
+    assert cleared.get("caption_style") is None
+    # The other clip is untouched.
+    assert pipeline.find_clip(pipeline.load_manifest(wd), "clip_02")["version"] == 0
+
+
+def test_rerender_rejects_bad_lengths(finished_job):
+    with pytest.raises(ValueError):
+        pipeline.rerender(finished_job, "clip_01", 2.0, 3.0)
+    with pytest.raises(KeyError):
+        pipeline.rerender(finished_job, "clip_99", 0.0, 4.0)
+
+
+def test_server_clip_editing(finished_job, tmp_path_factory, monkeypatch):
+    from fastapi.testclient import TestClient
+    import clipper.server as server
+    jobs = tmp_path_factory.mktemp("jobs")
+    monkeypatch.setattr(server, "JOBS_DIR", jobs)
+    job_dir = jobs / "abc123"
+    job_dir.parent.mkdir(exist_ok=True)
+    import shutil
+    shutil.copytree(finished_job, job_dir)
+    manifest = pipeline.load_manifest(job_dir)
+    job = {"id": "abc123", "created": 1.0, "source": "x", "label": "x", "status": "done",
+           "stage": "Done", "progress": 1.0, "settings": manifest["settings"],
+           "clips": manifest["clips"], "error": None}
+    (job_dir / "job.json").write_text(json.dumps(job))
+    edits = []
+    monkeypatch.setattr(server._queue, "put", edits.append)  # don't render in the worker
+    with TestClient(server.app) as c:
+        r = c.get("/api/jobs/abc123/clips/clip_01/editor")
+        assert r.status_code == 200 and r.json()["clip"]["title"] == "First"
+        assert c.get("/api/jobs/abc123/clips/nope/editor").status_code == 404
+        bad = [
+            {"start": 0, "end": 1},                                  # too short
+            {"start": 0, "end": 4, "caption_style": "fancy"},
+            {"start": 0, "end": 4, "layout": "diagonal"},
+            {"start": 0, "end": 4, "corrections": {"abc": "x"}},
+            {"start": 0, "end": 4, "corrections": {"1.00": "x" * 61}},
+        ]
+        for body in bad:
+            assert c.post("/api/jobs/abc123/clips/clip_01", json=body).status_code == 400, body
+        assert c.post("/api/jobs/abc123/clips/nope", json={"start": 0, "end": 4}).status_code == 404
+        body = {"start": 0.5, "end": 4, "title": "T", "caption_style": "neon", "layout": "",
+                "corrections": {"0.00": "Many"}}
+        r = c.post("/api/jobs/abc123/clips/clip_01", json=body)
+        assert r.status_code == 200 and r.json() == {"status": "rendering"}
+        assert edits[0][:3] == ("edit", "abc123", "clip_01") and edits[0][3]["caption_style"] == "neon"
+        clip = next(x for x in c.get("/api/jobs/abc123").json()["clips"] if x["id"] == "clip_01")
+        assert clip["rendering"] is True
+        assert c.post("/api/jobs/abc123/clips/clip_01", json=body).status_code == 409  # already busy
+        # The worker step itself: renders, swaps the clip into job.json, clears the flag.
+        server._edit_clip("abc123", "clip_01", edits[0][3])
+        clip = next(x for x in c.get("/api/jobs/abc123").json()["clips"] if x["id"] == "clip_01")
+        assert clip["version"] == 1 and not clip.get("rendering") and clip["title"] == "T"
+        assert c.get(f"/api/jobs/abc123/files/{clip['video']}").status_code == 200
+        # Errors in the worker are reported on the clip.
+        server._edit_clip("abc123", "clip_01", {**edits[0][3], "start": 0, "end": 1})
+        clip = next(x for x in c.get("/api/jobs/abc123").json()["clips"] if x["id"] == "clip_01")
+        assert "between" in clip["edit_error"] and not clip["rendering"]
+    # Editing waits for the run to finish.
+    job["status"] = "running"
+    (job_dir / "job.json").write_text(json.dumps(job))
+    with TestClient(server.app) as c:
+        assert c.post("/api/jobs/abc123/clips/clip_01", json={"start": 0, "end": 4}).status_code == 409
