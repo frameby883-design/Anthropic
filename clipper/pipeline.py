@@ -32,10 +32,22 @@ def resolve_names(found: dict[int, str], given: list[str]) -> dict[int, str]:
     return names
 
 
+def _throttled(report: Progress, every: float = 0.5) -> Progress:
+    """Pass on a progress update when the stage changes, or at most every `every` seconds."""
+    last = {"msg": None, "t": 0.0, "frac": -1.0}
+
+    def wrapped(msg: str, frac: float) -> None:
+        now = time.monotonic()
+        if msg != last["msg"] or frac >= 1.0 or (now - last["t"] >= every and frac > last["frac"]):
+            last.update(msg=msg, t=now, frac=frac)
+            report(msg, frac)
+    return wrapped
+
+
 def run(source: str, workdir: Path, settings: ClipSettings,
         on_progress: Progress | None = None) -> dict:
     """Process `source` into clips in `workdir`. Returns the manifest (also saved as clips.json)."""
-    report = on_progress or (lambda msg, frac: None)
+    report = _throttled(on_progress or (lambda msg, frac: None))
     ingest.require_ffmpeg()
     workdir.mkdir(parents=True, exist_ok=True)
 

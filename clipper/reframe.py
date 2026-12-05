@@ -121,6 +121,7 @@ class LayoutPlan:
     half_w: int
     half_h: int
     speaker_sides: dict = field(default_factory=dict)  # diarized speaker -> LEFT/RIGHT
+    shot_cuts: list = field(default_factory=list)      # frames where the source cuts to a new shot
 
     @property
     def split(self) -> np.ndarray:
@@ -169,6 +170,42 @@ def _camera(target: np.ndarray, fps: float, dead: float) -> np.ndarray:
                 moving = False
         cam[k] = pos
     return cam
+
+
+CUT_THRESHOLD = 0.5  # histogram correlation below this between consecutive frames = a new shot
+
+
+def _signature(frame: np.ndarray) -> np.ndarray:
+    """A tiny luminance histogram for spotting shot changes."""
+    small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (64, 36), interpolation=cv2.INTER_AREA)
+    hist = cv2.calcHist([small], [0], None, [32], [0, 256])
+    return cv2.normalize(hist, hist).flatten()
+
+
+def is_cut(prev_sig: np.ndarray | None, sig: np.ndarray) -> bool:
+    if prev_sig is None:
+        return False
+    return cv2.compareHist(prev_sig, sig, cv2.HISTCMP_CORREL) < CUT_THRESHOLD
+
+
+def _segments(labels: np.ndarray, cuts: list[int]) -> list[tuple[int, int]]:
+    """Runs of one label, also broken at shot changes."""
+    bounds = {0, len(labels)} | {c for c in cuts if 0 < c < len(labels)}
+    for a, b in _runs(labels):
+        bounds |= {a, b}
+    edges = sorted(bounds)
+    return list(zip(edges[:-1], edges[1:]))
+
+
+def _interp_within(frames: np.ndarray, idx: list[int], vals, segments, fallback: np.ndarray) -> np.ndarray:
+    """Interpolate samples, using only the samples inside each segment (no blending across cuts)."""
+    out = fallback.copy()
+    idx_a, vals_a = np.asarray(idx), np.asarray(vals, dtype=float)
+    for a, b in segments:
+        sel = (idx_a >= a) & (idx_a < b)
+        if sel.any():
+            out[a:b] = np.interp(frames[a:b], idx_a[sel], vals_a[sel])
+    return out
 
 
 def _runs(labels: np.ndarray) -> list[tuple[int, int]]:
@@ -379,17 +416,26 @@ def plan_layout(video: Path, fps: float, src_w: int, src_h: int, crop_w: int,
     mouths: list[tuple[float, float]] = []               # left, right mouth activity
     prev: float | None = None
     prev_grey: np.ndarray | None = None
+    prev_sig: np.ndarray | None = None
+    cuts: list[int] = []  # frames that start a new shot
     i = 0
     while detector is not None and detector.net is not None:
         if not cap.grab():
             break
         sample = i % step == 0
         before_sample = use_speaker and (i + 1) % step == 0
-        if sample or before_sample:
-            ok, frame = cap.retrieve()
-            if not ok:
-                i += 1
-                continue
+        ok, frame = cap.retrieve()  # every frame: shot changes are found to the frame
+        if not ok:
+            i += 1
+            continue
+        sig = _signature(frame)
+        if is_cut(prev_sig, sig):
+            cuts.append(i)
+            prev = None  # a new shot: no reason to stay on the old position
+            prev_grey = None
+            if not sample:  # look at the new shot straight away
+                sample = True
+        prev_sig = sig
         if before_sample and not sample:
             prev_grey = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (3, 3), 0)
         if sample:
@@ -470,29 +516,45 @@ def plan_layout(video: Path, fps: float, src_w: int, src_h: int, crop_w: int,
         nearest = np.clip(np.searchsorted(sample_idx, frames, side="right") - 1, 0, None)
         labels = sample_labels[nearest]
         labels = _hold(_vote(labels, max(1, int(fps * 1.5)) | 1), int(fps * 2))
+        # The vote and hold must not carry a framing over a shot change: within
+        # each shot, re-derive from that shot's own samples where they disagree.
+        for a, b in _segments(np.zeros(n, int), cuts):
+            own = [sample_labels[j] for j, s_i in enumerate(sample_idx) if a <= s_i < b]
+            if own and labels[a] not in own:
+                labels[a:b] = np.where(np.isin(labels[a:b], own), labels[a:b],
+                                       max(set(own), key=own.count))
     else:
         labels = np.full(n, SINGLE)
+    segments = _segments(labels, cuts)
 
     # Where the single crop points: the main face, or the active speaker.
     centre = src_w / 2
-    target = np.interp(frames, single_idx, single_x) if single_x else np.full(n, centre)
+    target = np.full(n, centre)
+    if single_x:
+        target = _interp_within(frames, single_idx, single_x, segments, np.interp(frames, single_idx, single_x))
     if pairs:
         p = np.asarray(pairs)
-        left_x = np.interp(frames, pair_idx, p[:, 0])
-        right_x = np.interp(frames, pair_idx, p[:, 2])
+        left_x = _interp_within(frames, pair_idx, p[:, 0], segments, np.interp(frames, pair_idx, p[:, 0]))
+        right_x = _interp_within(frames, pair_idx, p[:, 2], segments, np.interp(frames, pair_idx, p[:, 2]))
         target = np.where(labels == LEFT, left_x, np.where(labels == RIGHT, right_x, target))
-    # The camera is smoothed within each run of one label, so a change of
-    # speaker is a clean cut rather than a slow pan across the room.
+    # The camera is smoothed within each run of one label and each shot, so a
+    # change of speaker or of shot is a clean cut rather than a slow pan.
     cam = np.empty(n)
-    for a, b in _runs(labels):
+    for a, b in segments:
         cam[a:b] = _camera(target[a:b], fps, 0.06 * crop_w)
     cam = np.clip(cam, crop_w / 2, src_w - crop_w / 2)
 
     if pairs:
         dead = 0.06 * half_w
         lift = 0.1 * half_h  # put faces a little above the middle of each half
-        top_x, top_y, bot_x, bot_y = (
-            _camera(np.interp(frames, pair_idx, p[:, k]), fps, dead) for k in range(4))
+        tracks = []
+        for k in range(4):
+            raw = _interp_within(frames, pair_idx, p[:, k], segments, np.interp(frames, pair_idx, p[:, k]))
+            out = np.empty(n)
+            for a, b in segments:
+                out[a:b] = _camera(raw[a:b], fps, dead)
+            tracks.append(out)
+        top_x, top_y, bot_x, bot_y = tracks
         top_y, bot_y = top_y + lift, bot_y + lift
     else:
         top_x = bot_x = cam
@@ -500,7 +562,7 @@ def plan_layout(video: Path, fps: float, src_w: int, src_h: int, crop_w: int,
     clip_x = lambda a: np.clip(a, half_w / 2, src_w - half_w / 2)
     clip_y = lambda a: np.clip(a, half_h / 2, src_h - half_h / 2)
     return LayoutPlan(labels, cam, clip_x(top_x), clip_y(top_y), clip_x(bot_x), clip_y(bot_y),
-                      half_w, half_h, sides)
+                      half_w, half_h, sides, cuts)
 
 
 def track_centres(video: Path, fps: float, src_w: int, crop_w: int,

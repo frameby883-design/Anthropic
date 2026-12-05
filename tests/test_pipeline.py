@@ -1243,3 +1243,47 @@ def test_server_publishing(platforms, empty_library, finished_job, tmp_path_fact
         assert c.delete("/api/schedule/nope").status_code == 404
         assert [p["id"] for p in c.get("/api/schedule").json()] == [pid]
         assert c.delete("/api/accounts/youtube").json()[0]["connected"] is False
+
+
+# --- Fixes from the first real end-to-end run ---------------------------------------
+
+class FaceByBrightness:
+    """Fake detector: one face on the left in dark shots, on the right in bright ones."""
+    net = True
+
+    def faces(self, frame):
+        x = 300.0 if frame.mean() < 100 else 980.0
+        return [(x, 360.0, 9000.0, 0.9)]
+
+
+def test_camera_jumps_at_a_shot_change(tmp_path):
+    clip = tmp_path / "cut.mp4"
+    frames = np.concatenate([np.full((90, 720, 1280, 3), 40, np.uint8),     # 3 s dark shot
+                             np.full((90, 720, 1280, 3), 200, np.uint8)])   # hard cut to a bright one
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
+                    "-s", "1280x720", "-r", "30", "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    str(clip)], input=frames.tobytes(), check=True)
+    plan = reframe.plan_layout(clip, 30.0, 1280, 720, 404, 1080, 1920, FaceByBrightness(), "single")
+    assert plan.shot_cuts == [90]
+    assert abs(plan.cam[85] - 300) < 5           # on the first face until the cut...
+    assert abs(plan.cam[90] - 980) < 5           # ...and on the new one from the very first frame after it
+    assert np.all(np.abs(np.diff(plan.cam[:90])) < 1) and np.all(np.abs(np.diff(plan.cam[91:])) < 1)
+    assert reframe.is_cut(None, reframe._signature(frames[0])) is False
+
+
+def test_progress_is_throttled(monkeypatch):
+    calls, now = [], [0.0]
+    monkeypatch.setattr(pipeline.time, "monotonic", lambda: now[0])
+    report = pipeline._throttled(lambda m, f: calls.append((m, f)), every=0.5)
+    for k in range(100):          # 100 updates in 1 s
+        now[0] = k / 100
+        report("Identifying speakers", 0.45 + k / 1000)
+    report("Rendering clip 1 of 3", 0.6)   # a new stage always gets through
+    report("Done", 1.0)
+    assert 2 <= len([c for c in calls if c[0] == "Identifying speakers"]) <= 3
+    assert calls[-2:] == [("Rendering clip 1 of 3", 0.6), ("Done", 1.0)]
+
+
+def test_lexicon_skips_negations():
+    words = [Word(i * 1.0, i * 1.0 + 0.8, t) for i, t in enumerate("we never failed at success".split())]
+    assert [(m.text, m.emoji) for m in emphasis.auto_marks(words)] == [("success", "🏆")]
