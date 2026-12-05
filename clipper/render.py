@@ -8,7 +8,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .captions import write_ass
+from . import emphasis
+from .captions import emoji_anchor, write_ass
 from .config import ClipSettings
 from .ingest import probe
 from .reframe import LEFT, SPLIT, FaceDetector, LayoutPlan, crop_geometry, plan_layout
@@ -29,11 +30,13 @@ def cut(source: Path, start: float, end: float, out: Path) -> Path:
 def render_clip(source: Path, start: float, end: float, words: list[Word],
                 out_dir: Path, name: str, settings: ClipSettings,
                 detector: FaceDetector | None = None, turns: list | None = None,
-                names: dict[int, str] | None = None) -> dict:
+                names: dict[int, str] | None = None,
+                marks: list | None = None) -> dict:
     """Render one clip.
 
     `turns` are diarized speaker turns relative to `start`; `names` maps speaker
-    numbers to names for on-screen name tags.
+    numbers to names for on-screen name tags; `marks` (emphasis.Mark) are the
+    emphasised keywords, some with an emoji.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     segment = cut(source, start, end, out_dir / f"{name}.segment.mp4")
@@ -52,8 +55,10 @@ def render_clip(source: Path, start: float, end: float, words: list[Word],
         if plan is not None:
             halves = {spk: "top" if side == LEFT else "bottom"
                       for spk, side in plan.speaker_sides.items()}
+        keywords = {m.key for m in marks or []} if settings.keywords else None
         write_ass(out_dir / ass_name, words, start, end, settings,
-                  plan.split_at(fps) if plan is not None else None, names, halves)
+                  plan.split_at(fps) if plan is not None else None, names, halves, keywords)
+    cues = _emoji_cues(marks or [], start, end, settings, plan, fps)
 
     out_name = f"{name}.mp4"
     cmd = [
@@ -89,6 +94,8 @@ def render_clip(source: Path, start: float, end: float, words: list[Word],
             else:
                 out = _window(frame, src_w / 2, y0 + crop_h / 2, crop_w, crop_h,
                               settings.width, settings.height)
+            if cues:
+                emphasis.draw_emoji(out, cues, k / fps)
             proc.stdin.write(out.tobytes())
             k += 1
     finally:
@@ -109,6 +116,25 @@ def render_clip(source: Path, start: float, end: float, words: list[Word],
             "subtitles": ass_name if settings.captions else None,
             "layout": plan.kind if plan is not None else "single",
             "cuts": plan.speaker_cuts if plan is not None else 0}
+
+
+def _emoji_cues(marks: list, start: float, end: float, settings: ClipSettings,
+                plan: LayoutPlan | None, fps: float) -> list[emphasis.EmojiCue]:
+    """When and where each emoji shows, in clip time."""
+    if not (settings.captions and settings.emojis and marks and emphasis.available()):
+        return []
+    split_at = plan.split_at(fps) if plan is not None else None
+    timed = sorted((float(m.key) - start, m.emoji) for m in marks if m.emoji)
+    cues = []
+    for i, (t, e) in enumerate(timed):
+        t = max(0.0, t)
+        nxt = timed[i + 1][0] if i + 1 < len(timed) else end - start
+        stop = min(t + emphasis.EMOJI_SECONDS, nxt - 0.05, end - start)
+        if stop - t < 0.4 or emphasis.emoji_image(e, 64) is None:
+            continue
+        cx, bottom, size = emoji_anchor(settings, bool(split_at and split_at(t)))
+        cues.append(emphasis.EmojiCue(t, stop, e, cx, bottom, size))
+    return cues
 
 
 def _window(frame, cx: float, cy: float, w: int, h: int, out_w: int, out_h: int):

@@ -14,7 +14,8 @@ from .diarize import Turn, clip_turns, diarize, label_words
 from .highlights import find_highlights
 from .reframe import FaceDetector
 from .render import render_clip
-from .transcribe import Segment, Word, transcribe, words_between
+from . import emphasis
+from .transcribe import Segment, Word, transcribe, word_key, words_between
 from .transcribe import load as load_transcript
 
 log = logging.getLogger(__name__)
@@ -101,11 +102,6 @@ def _relative(path: Path, base: Path) -> str:
         return str(path.resolve())
 
 
-def word_key(start: float) -> str:
-    """Stable id of a transcript word: its start time to the hundredth of a second."""
-    return f"{start:.2f}"
-
-
 def apply_corrections(segments: list[Segment], corrections: dict[str, str]) -> list[Segment]:
     """Copies of `segments` with corrected word text; an empty correction hides the word."""
     if not corrections:
@@ -127,8 +123,9 @@ def _render_one(video: Path, workdir: Path, clip_id: str, version: int, start: f
     """Render one clip and return its manifest entry."""
     words = words_between(segments, start, end)
     name = clip_id if version == 0 else f"{clip_id}.v{version}"
+    marks = emphasis.marks_for_clip(words, meta, end - start)
     files = render_clip(video, start, end, words, workdir / "clips", name, settings, detector,
-                        clip_turns(turns, start, end) if turns else None, names)
+                        clip_turns(turns, start, end) if turns else None, names, marks)
     speakers = sorted({w.speaker for w in words if w.speaker is not None})
     return {
         **meta,
@@ -140,6 +137,7 @@ def _render_one(video: Path, workdir: Path, clip_id: str, version: int, start: f
         "transcript": " ".join(w.text for w in words),
         "speakers": len(speakers),
         "speaker_names": [names[s] for s in speakers if s in names],
+        "marks": [m.to_dict() for m in marks],
         "layout": files.pop("layout"),
         "cuts": files.pop("cuts"),
         **{k: f"clips/{v}" if v else None for k, v in files.items()},
@@ -221,12 +219,16 @@ def editor_data(workdir: Path, clip_id: str, pad: float = 60.0) -> dict:
 
 def rerender(workdir: Path, clip_id: str, start: float, end: float, *, title: str | None = None,
              caption_style: str | None = None, layout: str | None = None,
-             corrections: dict[str, str] | None = None) -> dict:
+             corrections: dict[str, str] | None = None,
+             marks: list[dict] | None = None) -> dict:
     """Re-render one clip after an edit and update the manifest. Returns the new clip entry.
 
     Corrections are saved for the whole video, so they also apply to clips
     rendered later. caption_style and layout override the project's settings
-    for this clip only ("" goes back to the project's).
+    for this clip only ("" goes back to the project's). `marks`
+    ([{"key", "emoji"}]) replaces the clip's emphasised words and emoji;
+    without it they are worked out again for the new range, unless they were
+    edited by hand before.
     """
     manifest = load_manifest(workdir)
     clip = find_clip(manifest, clip_id)
@@ -252,8 +254,13 @@ def rerender(workdir: Path, clip_id: str, start: float, end: float, *, title: st
 
     segments, turns = _speech(workdir, manifest)
     names = {int(k[1:]) - 1: v for k, v in manifest.get("speaker_names", {}).items()}
-    keep = ("title", "hook", "score", "reason", "hashtags", "caption_style", "layout_mode")
+    keep = ("title", "hook", "score", "reason", "hashtags", "emphasis", "caption_style", "layout_mode")
     meta = {k: clip[k] for k in keep if k in clip}
+    if marks is not None:
+        meta["marks"] = [{"key": m["key"], "emoji": m.get("emoji", "")} for m in marks]
+        meta["marks_edited"] = True
+    elif clip.get("marks_edited"):
+        meta["marks"], meta["marks_edited"] = clip.get("marks", []), True
     if title is not None and title.strip():
         meta["title"] = " ".join(title.split())[:100]
     meta["edited"] = True

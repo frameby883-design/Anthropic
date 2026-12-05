@@ -59,6 +59,12 @@ class ClipSettings:
     # Colour the emphasised word by speaker when diarization found several:
     # speaker 1 uses the style's highlight, the others take SPEAKER_COLORS in turn.
     speaker_colors: bool = True
+    # Keyword emphasis: the words that carry each clip (chosen by Claude, or by a
+    # built-in word list) stay in the style's keyword colour and a little larger.
+    # Emoji: some keywords also get an emoji that pops up above the captions.
+    keywords: bool = True
+    emojis: bool = True
+    caption_keyword: str | None = None  # keyword colour; None = the style's
 
     # Name tags shown when a speaker starts talking. Names come from
     # speaker_names (in speaker order; "" = let Claude find it) or, where the

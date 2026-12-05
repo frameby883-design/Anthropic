@@ -148,6 +148,8 @@ async def create_job(
     caption_highlight: str = Form(""),  # empty = the style's colour
     speaker_colors: bool = Form(True),
     show_names: bool = Form(True),
+    keywords: bool = Form(True),
+    emojis: bool = Form(True),
     names: str = Form(""),  # comma-separated, in speaker order
 ):
     if not url and not (file and file.filename):
@@ -186,7 +188,7 @@ async def create_job(
         extra_instructions=prompt, captions=captions, reframe=reframe, layout=layout,
         num_speakers=num_speakers or None,
         caption_style=caption_style, caption_highlight=caption_highlight or None,
-        speaker_colors=speaker_colors,
+        speaker_colors=speaker_colors, keywords=keywords, emojis=emojis,
         show_names=show_names, speaker_names=[n.strip()[:40] for n in names.split(",")][:10] if names.strip() else [],
     )
     job = {"id": job_id, "created": time.time(), "source": source, "label": label, "status": "queued",
@@ -218,6 +220,11 @@ def get_file(job_id: str, path: str):
     return FileResponse(target)
 
 
+class MarkEdit(BaseModel):
+    key: str = Field(pattern=r"^\d+\.\d\d$")  # word key
+    emoji: str = Field("", max_length=16)
+
+
 class ClipEdit(BaseModel):
     start: float = Field(ge=0)
     end: float = Field(gt=0)
@@ -225,6 +232,7 @@ class ClipEdit(BaseModel):
     caption_style: str | None = None  # "" = the project's style
     layout: str | None = None         # "" = the project's layout
     corrections: dict[str, str] = Field(default_factory=dict)  # word key -> text ("" hides it)
+    marks: list[MarkEdit] | None = Field(None, max_length=500)  # emphasised words; None = keep/auto
 
 
 def _job_dir_done(job_id: str) -> Path:

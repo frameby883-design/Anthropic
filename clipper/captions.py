@@ -8,7 +8,9 @@ from typing import Callable
 from . import styles
 from .config import SPEAKER_COLORS, ClipSettings
 from .styles import CaptionStyle
-from .transcribe import Word
+from .transcribe import Word, word_key
+
+KEYWORD_SCALE = 112  # % size of an emphasised keyword
 
 
 def _ass_color(hex_color: str) -> str:
@@ -56,17 +58,32 @@ def _word_text(word: Word, style: CaptionStyle) -> str:
     return _escape(word.text.upper() if style.uppercase else word.text)
 
 
-def _line_text(chunk: list[Word], wi: int, style: CaptionStyle, base: str, hi: str) -> str:
-    """The text of a caption line while word `wi` is being spoken, with its emphasis."""
+def _line_text(chunk: list[Word], wi: int, style: CaptionStyle, base: str, hi: str,
+               keywords: set[int] = frozenset()) -> str:
+    """The text of a caption line while word `wi` is being spoken, with its emphasis.
+
+    Words whose id() is in `keywords` stay in the keyword colour and a little larger.
+    """
     big = f"\\fscx{style.active_scale}\\fscy{style.active_scale}"
     normal = "\\fscx100\\fscy100"
+    kw_scale = f"\\fscx{KEYWORD_SCALE}\\fscy{KEYWORD_SCALE}"
+    kw_big = max(style.active_scale + 8, KEYWORD_SCALE)
+    kw_big = f"\\fscx{kw_big}\\fscy{kw_big}"
+    kwc = _ass_color(style.keyword)
     parts = []
     for wj, other in enumerate(chunk):
         text = _word_text(other, style)
+        is_kw = id(other) in keywords
         if style.mode == "karaoke":
-            colour = hi if wj == wi else (base if wj < wi else _ass_color(style.dim))
-            scale = big if wj == wi else normal
+            if wj == wi:
+                colour, scale = (kwc, kw_big) if is_kw else (hi, big)
+            else:
+                colour = kwc if is_kw else (base if wj < wi else _ass_color(style.dim))
+                scale = kw_scale if is_kw else normal
             parts.append(f"{{\\c{colour}{scale}}}{text}")
+        elif is_kw and (wj != wi or style.mode in ("none", "color")):
+            scale = kw_big if wj == wi and style.mode != "none" else kw_scale
+            parts.append(f"{{\\c{kwc}{scale}}}{text}{{\\c{base}{normal}}}")
         elif wj != wi or style.mode == "none":
             parts.append(text)
         elif style.mode == "marker":
@@ -83,7 +100,8 @@ def build_ass(words: list[Word], clip_start: float, clip_end: float,
               settings: ClipSettings,
               split_at: Callable[[float], bool] | None = None,
               names: dict[int, str] | None = None,
-              speaker_half: dict[int, str] | None = None) -> str:
+              speaker_half: dict[int, str] | None = None,
+              keywords: set[str] | None = None) -> str:
     """Return ASS subtitle text for the words of one clip (times relative to clip_start).
 
     The look comes from the caption style preset (see styles.py) plus any
@@ -92,7 +110,8 @@ def build_ass(words: list[Word], clip_start: float, clip_end: float,
     sit on the seam between the two speakers instead of in the lower third.
     `names` maps speaker numbers to names: a name tag appears when that speaker
     starts talking. `speaker_half` ("top"/"bottom") puts the tag in the speaker's
-    half of a split screen.
+    half of a split screen. `keywords` holds the word keys (transcribe.word_key)
+    of emphasised words.
     """
     style = styles.resolve(settings)
     w, h = settings.width, settings.height
@@ -116,11 +135,14 @@ Style: Name,{style.font},{int(min(style.size * 0.6, 52))},&H00141414,&H00141414,
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-    clip_words = [
-        Word(max(wd.start, clip_start) - clip_start, min(wd.end, clip_end) - clip_start, wd.text,
-             wd.speaker)
-        for wd in words if wd.end > clip_start and wd.start < clip_end
-    ]
+    clip_words, kw_ids = [], set()
+    for wd in words:
+        if wd.end > clip_start and wd.start < clip_end:
+            cw = Word(max(wd.start, clip_start) - clip_start, min(wd.end, clip_end) - clip_start,
+                      wd.text, wd.speaker)
+            clip_words.append(cw)
+            if keywords and word_key(wd.start) in keywords:
+                kw_ids.add(id(cw))
     palette = [_ass_color(c) for c in speaker_palette(settings)]
     events: list[str] = []
     chunks = chunk_words(clip_words, style.words_per_line)
@@ -145,7 +167,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             lead = f"{{{pos}{line_glow}{pop}}}" if (pos or line_glow or pop) else ""
             events.append(
                 f"Dialogue: 0,{_ts(start)},{_ts(end)},Caption,,0,0,0,,"
-                f"{lead}{_line_text(chunk, wi, style, base, line_hi)}"
+                f"{lead}{_line_text(chunk, wi, style, base, line_hi, kw_ids)}"
             )
     if settings.show_names and names:
         events += _name_tags(chunks, names, speaker_half or {}, split_at, palette, hi,
@@ -192,11 +214,28 @@ def _name_tags(chunks: list[list[Word]], names: dict[int, str], speaker_half: di
     return tags
 
 
+def emoji_anchor(settings: ClipSettings, split: bool) -> tuple[int, int, int]:
+    """Where an emoji goes: (centre x, bottom y, size) in output pixels.
+
+    Above the caption line, clear of the speaker name tag that can sit there.
+    """
+    style = styles.resolve(settings)
+    w, h, size = settings.width, settings.height, style.size
+    em = int(min(max(size * 1.8, w * 0.1), w * 0.18))
+    reserve = int(min(size * 0.6, 52)) + 44 if settings.show_names else 0
+    if split:
+        bottom = h // 2 - int(size * 0.75) - reserve
+    else:
+        bottom = h - int(h * style.position) - int(size * 1.35) - reserve
+    return w // 2, bottom - 8, em
+
+
 def write_ass(path: Path, words: list[Word], clip_start: float, clip_end: float,
               settings: ClipSettings,
               split_at: Callable[[float], bool] | None = None,
               names: dict[int, str] | None = None,
-              speaker_half: dict[int, str] | None = None) -> Path:
-    path.write_text(build_ass(words, clip_start, clip_end, settings, split_at, names, speaker_half),
-                    encoding="utf-8")
+              speaker_half: dict[int, str] | None = None,
+              keywords: set[str] | None = None) -> Path:
+    path.write_text(build_ass(words, clip_start, clip_end, settings, split_at, names, speaker_half,
+                              keywords), encoding="utf-8")
     return path

@@ -82,6 +82,9 @@
   .w.now { background: rgba(255,230,0,.25); }
   .w.fixed { text-decoration: underline dotted var(--accent); }
   .w.hidden { text-decoration: line-through; opacity: .5; }
+  .w.kw { color: #3DFF6E; font-weight: 700; }
+  .w .emo { font-size: 13px; margin-left: 2px; }
+  #ed-emoji { width: 5em; padding: 6px; font-size: 15px; text-align: center; }
   .w input { width: 8em; padding: 2px 4px; font-size: 14px; }
   .who { display: inline-block; font-size: 11px; font-weight: 700; padding: 0 6px; border-radius: 4px; color: #111; margin-right: 4px; }
   .wordbar { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0; min-height: 30px; align-items: center; font-size: 13px; color: var(--muted); }
@@ -124,6 +127,8 @@
       <input id="spk" name="num_speakers" type="number" min="0" max="10" value="0">
       <label class="check"><input type="checkbox" name="speaker_colors" checked> A caption colour for each speaker</label>
       <label class="check"><input type="checkbox" name="show_names" checked> Show speaker names</label>
+      <label class="check"><input type="checkbox" name="keywords" checked> Emphasise keywords</label>
+      <label class="check"><input type="checkbox" name="emojis" checked> Add emoji</label>
       <label for="names">Speaker names (optional, in order of appearance)</label>
       <input id="names" name="names" type="text" placeholder="e.g. Dana Reyes, Sam — blank lets Claude find them">
       <label for="style">Caption style</label>
@@ -176,9 +181,10 @@
     </section>
     <section>
       <h2>Transcript</h2>
-      <div class="wordbar" id="ed-wordbar">Click a word to jump to it. Double-click to fix its spelling.</div>
+      <div class="wordbar" id="ed-wordbar">Click a word to jump to it, emphasise it or give it an emoji. Double-click to fix its spelling.</div>
       <div class="transcript" id="ed-words"></div>
-      <p style="color:var(--muted);font-size:12px">Fixes apply to that word in every clip from this video. Clear a word to hide it from the captions.</p>
+      <p style="color:var(--muted);font-size:12px">Fixes apply to that word in every clip from this video. Clear a word to hide it from the captions.
+        <span style="color:#3DFF6E;font-weight:700">Green</span> words are emphasised in the captions.</p>
       <div class="foot"><button class="small" id="ed-cancel">Cancel</button>
         <button class="primary" id="ed-save" style="margin:0">Save and re-render</button></div>
       <div class="error" id="ed-err"></div>
@@ -198,7 +204,7 @@ $("#form").addEventListener("submit", async (e) => {
   e.preventDefault();
   $("#err").textContent = "";
   const fd = new FormData(e.target);
-  for (const k of ["captions", "reframe", "speaker_colors", "show_names"]) fd.set(k, e.target[k].checked ? "true" : "false");
+  for (const k of ["captions", "reframe", "speaker_colors", "show_names", "keywords", "emojis"]) fd.set(k, e.target[k].checked ? "true" : "false");
   if (!hlTouched) fd.delete("caption_highlight");  // let the style choose
   if (!fd.get("file")?.name) fd.delete("file");
   $("#submit").disabled = true;
@@ -274,7 +280,8 @@ function render(job) {
 }
 function fmt(t) { const m = Math.floor(t / 60), s = Math.floor(t % 60); return `${m}:${String(s).padStart(2, "0")}`; }
 // ---- Clip editor ---------------------------------------------------------
-const ed = { job: null, clip: null, words: [], fixes: {}, start: 0, end: 0, lo: 0, hi: 1, sel: -1, stopAt: null };
+const ed = { job: null, clip: null, words: [], fixes: {}, marks: {}, marksTouched: false,
+             start: 0, end: 0, lo: 0, hi: 1, sel: -1, stopAt: null };
 const PALETTE = ["#FFE600", "#3DD5FF", "#FF5FA2", "#7CFF6B", "#FF9F1C", "#B98CFF"];
 const round2 = (t) => Math.round(t * 100) / 100;
 
@@ -283,6 +290,7 @@ async function openEditor(job, clip) {
   const data = await r.json();
   if (!r.ok) { alert(data.detail || "Could not open the editor"); return; }
   Object.assign(ed, { job, clip: data.clip, words: data.words, fixes: {}, sel: -1, stopAt: null,
+    marks: Object.fromEntries((data.clip.marks || []).map((m) => [m.key, m.emoji || ""])), marksTouched: false,
     start: data.clip.start, end: data.clip.end, duration: data.duration, names: data.speaker_names });
   ed.lo = Math.max(0, Math.min(ed.start - 15, data.words[0]?.start ?? ed.start));
   ed.hi = Math.min(data.duration, Math.max(ed.end + 15, data.words.at(-1)?.end ?? ed.end));
@@ -328,8 +336,11 @@ function drawWords() {
     }
     prev = w.speaker;
     const t = wordText(w);
-    const cls = ["w", t !== w.original ? (t ? "fixed" : "hidden") : "", i === ed.sel ? "sel" : ""].join(" ");
-    html += `<span class="${cls}" data-i="${i}" title="${w.start.toFixed(2)} s">${esc(t || w.original)}</span> `;
+    const marked = w.key in ed.marks;
+    const cls = ["w", t !== w.original ? (t ? "fixed" : "hidden") : "", i === ed.sel ? "sel" : "",
+                 marked ? "kw" : ""].join(" ");
+    const emo = marked && ed.marks[w.key] ? `<span class="emo">${esc(ed.marks[w.key])}</span>` : "";
+    html += `<span class="${cls}" data-i="${i}" title="${w.start.toFixed(2)} s">${esc(t || w.original)}${emo}</span> `;
   });
   $("#ed-words").innerHTML = html;
   setRangeClasses();
@@ -344,7 +355,20 @@ function selectWord(i) {
   $("#ed-wordbar").innerHTML = `<b style="color:var(--text)">“${esc(wordText(w) || w.original)}”</b>
     <button class="small" id="ed-wstart">Start clip here</button>
     <button class="small" id="ed-wend">End clip after this</button>
-    <button class="small" id="ed-wfix">Fix spelling</button>`;
+    <button class="small" id="ed-wfix">Fix spelling</button>
+    <button class="small" id="ed-wkw">${w.key in ed.marks ? "Remove emphasis" : "★ Emphasise"}</button>
+    <input id="ed-emoji" maxlength="16" placeholder="emoji" aria-label="Emoji for this word"
+      value="${esc(ed.marks[w.key] || "")}">`;
+  $("#ed-wkw").onclick = () => {
+    if (w.key in ed.marks) delete ed.marks[w.key]; else ed.marks[w.key] = "";
+    ed.marksTouched = true; drawWords(); selectWord(i);
+  };
+  $("#ed-emoji").onchange = (e) => {
+    const v = e.target.value.trim();
+    if (v) ed.marks[w.key] = v; else if (w.key in ed.marks) ed.marks[w.key] = "";
+    ed.marksTouched = true; drawWords(); selectWord(i);
+  };
+  $("#ed-emoji").onkeydown = (e) => e.stopPropagation();
   $("#ed-wstart").onclick = () => setRange(w.start - 0.15, ed.end);
   $("#ed-wend").onclick = () => setRange(ed.start, w.end + 0.35);
   $("#ed-wfix").onclick = () => fixWord(i);
@@ -406,6 +430,7 @@ $("#ed-save").onclick = async () => {
   $("#ed-err").textContent = "";
   const body = { start: ed.start, end: ed.end, title: $("#ed-name").value, corrections: ed.fixes,
                  caption_style: $("#ed-style").value, layout: $("#ed-layout").value };
+  if (ed.marksTouched) body.marks = Object.entries(ed.marks).map(([key, emoji]) => ({ key, emoji }));
   $("#ed-save").disabled = true;
   try {
     const r = await fetch(`/api/jobs/${ed.job.id}/clips/${cid(ed.clip)}`, {

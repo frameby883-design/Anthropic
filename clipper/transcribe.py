@@ -78,6 +78,11 @@ def load(path: Path) -> list[Segment]:
     ]
 
 
+def word_key(start: float) -> str:
+    """Stable id of a transcript word: its start time to the hundredth of a second."""
+    return f"{start:.2f}"
+
+
 def all_words(segments: list[Segment]) -> list[Word]:
     return [w for s in segments for w in s.words]
 

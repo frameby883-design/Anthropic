@@ -32,6 +32,7 @@ class CaptionStyle:
     glow: int = 0            # blur radius of a glow in the highlight colour; 0 = none
     dim: str = "#8A8F99"     # colour of upcoming words in karaoke mode
     position: float = 0.28   # distance from the bottom, as a fraction of the height
+    keyword: str = "#3DFF6E" # colour of emphasised keywords (they stay coloured and larger)
 
 
 PRESETS: dict[str, CaptionStyle] = {
@@ -51,17 +52,17 @@ PRESETS: dict[str, CaptionStyle] = {
         "Minimal: classic subtitles",
         font="Inter", size=60, color="#FFFFFF", highlight="#FFFFFF",
         uppercase=False, words_per_line=7, outline=3, shadow=2, mode="none", active_scale=100,
-        pop=False, position=0.18),
+        pop=False, position=0.18, keyword="#FFE600"),
     "neon": CaptionStyle(
         "Neon: glowing text",
         font="Inter Display", size=86, color="#FFFFFF", highlight="#39FF9C",
         uppercase=True, words_per_line=2, outline=4, outline_color="#0B0B0B", shadow=0,
-        glow=10, active_scale=112),
+        glow=10, active_scale=112, keyword="#FF5FD2"),
     "word": CaptionStyle(
         "One word: a single big word at a time",
         font="Inter Display", size=124, color="#FFFFFF", highlight="#FFE600",
         uppercase=True, words_per_line=1, outline=8, shadow=4, mode="none", active_scale=100,
-        position=0.33),
+        position=0.33, keyword="#FFE600"),
 }
 DEFAULT_PRESET = "bold"
 
@@ -76,5 +77,6 @@ def resolve(settings) -> CaptionStyle:
         "highlight": settings.caption_highlight,
         "uppercase": settings.caption_uppercase,
         "words_per_line": settings.caption_words_per_line,
+        "keyword": getattr(settings, "caption_keyword", None),
     }
     return replace(style, **{k: v for k, v in overrides.items() if v is not None})

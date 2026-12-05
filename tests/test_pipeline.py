@@ -12,7 +12,7 @@ import pytest
 
 from clipper import captions, diarize, highlights, pipeline, reframe, render
 from clipper.config import ClipSettings
-from clipper.highlights import ClipChoice, ClipChoices, Highlight, Selection, SpeakerName
+from clipper.highlights import ClipChoice, ClipChoices, Emphasis, Highlight, Selection, SpeakerName
 from clipper.transcribe import Segment, Word
 
 SENTENCE = "Most people think success is about talent. It is not. It is about showing up every day."
@@ -74,7 +74,9 @@ def test_refine_snaps_to_words_and_drops_overlaps():
 
 def test_find_highlights_uses_structured_output():
     parsed = ClipChoices(clips=[ClipChoice(start=0.0, end=4.0, title="Talent is a myth", hook="Most people think",
-                                           score=88, reason="Contrarian hook", hashtags=["#success", "mindset"])],
+                                           score=88, reason="Contrarian hook", hashtags=["#success", "mindset"],
+                                           emphasis=[Emphasis(text=" talent ", emoji="🎯"),
+                                                     Emphasis(text="", emoji="")])],
                          speakers=[SpeakerName(label="S1", name="  Dana   Reyes "), SpeakerName(label="S2", name=""),
                                    SpeakerName(label="speaker", name="Bogus")])
     calls = {}
@@ -88,6 +90,7 @@ def test_find_highlights_uses_structured_output():
     out = sel.clips
     assert sel.speaker_names == {0: "Dana Reyes"}   # empty and malformed entries are dropped
     assert out[0].title == "Talent is a myth" and out[0].hashtags == ["success", "mindset"]
+    assert out[0].emphasis == [{"text": "talent", "emoji": "🎯"}]
     assert calls["model"] == "claude-opus-5-5"
     assert calls["output_format"] is ClipChoices
     assert "[0.0-" in calls["messages"][0]["content"]
@@ -646,9 +649,11 @@ def test_server_clip_editing(finished_job, tmp_path_factory, monkeypatch):
             {"start": 0, "end": 4, "layout": "diagonal"},
             {"start": 0, "end": 4, "corrections": {"abc": "x"}},
             {"start": 0, "end": 4, "corrections": {"1.00": "x" * 61}},
+            {"start": 0, "end": 4, "marks": [{"key": "one", "emoji": ""}]},
+            {"start": 0, "end": 4, "marks": [{"key": "1.00", "emoji": "x" * 17}]},
         ]
         for body in bad:
-            assert c.post("/api/jobs/abc123/clips/clip_01", json=body).status_code == 400, body
+            assert c.post("/api/jobs/abc123/clips/clip_01", json=body).status_code in (400, 422), body
         assert c.post("/api/jobs/abc123/clips/nope", json={"start": 0, "end": 4}).status_code == 404
         body = {"start": 0.5, "end": 4, "title": "T", "caption_style": "neon", "layout": "",
                 "corrections": {"0.00": "Many"}}
@@ -672,3 +677,98 @@ def test_server_clip_editing(finished_job, tmp_path_factory, monkeypatch):
     (job_dir / "job.json").write_text(json.dumps(job))
     with TestClient(server.app) as c:
         assert c.post("/api/jobs/abc123/clips/clip_01", json={"start": 0, "end": 4}).status_code == 409
+
+
+# --- Keyword emphasis and emoji -------------------------------------------------
+
+from clipper import emphasis
+
+
+def test_match_phrases_marks_every_occurrence_and_one_emoji():
+    words = make_segments()[0].words  # "Most people think success is about talent. It is not. ..."
+    marks = emphasis.match_phrases(words, [{"text": "Talent", "emoji": "🎯"},
+                                           {"text": "showing up", "emoji": "💪"},
+                                           {"text": "it is", "emoji": "❌"},      # only stopwords
+                                           {"text": "nowhere", "emoji": "🚀"}])   # not in the clip
+    texts = [m.text for m in marks]
+    assert texts == ["talent.", "showing", "up"]
+    assert [m.emoji for m in marks] == ["🎯", "💪", ""]
+    assert emphasis.match_phrases(words, [{"text": "about", "emoji": "not an emoji"}])[0].emoji == ""
+
+
+def test_auto_marks_and_thinning():
+    words = [Word(i * 1.0, i * 1.0 + 0.8, t) for i, t in
+             enumerate("We made 3 million dollars, I was crying and laughing so much money".split())]
+    marks = emphasis.auto_marks(words)
+    got = {m.text: m.emoji for m in marks}
+    assert got["3"] == "" and got["million"] == "💰" and got["laughing"] == "😂" and got["crying"] == "😭"
+    assert "We" not in got and "so" not in got
+    thinned = emphasis.thin(marks, 12.0)
+    emoji_times = [float(m.key) for m in thinned if m.emoji]
+    assert all(b - a >= emphasis.MIN_EMOJI_GAP for a, b in zip(emoji_times, emoji_times[1:]))
+    assert len(emoji_times) <= 2 and len(thinned) <= 5
+
+
+def test_marks_for_clip_prefers_edits_then_claude_then_lexicon():
+    words = make_segments()[0].words
+    key = emphasis.word_key(words[3].start)  # "success"
+    assert [m.text for m in emphasis.marks_for_clip(words, {"marks": [{"key": key, "emoji": "🏆"},
+                                                                     {"key": "99.99"}]}, 7)] == ["success"]
+    claude = emphasis.marks_for_clip(words, {"emphasis": [{"text": "every day", "emoji": ""}]}, 7)
+    assert [m.text for m in claude] == ["every", "day."]
+    fallback = emphasis.marks_for_clip(words, {"emphasis": []}, 7)
+    assert [(m.text, m.emoji) for m in fallback] == [("think", "🤔"), ("success", "")]  # one emoji per 7 s clip
+
+
+def test_keywords_stay_coloured_in_captions():
+    words = make_segments()[0].words
+    s = ClipSettings(caption_style="bold")
+    green = captions._ass_color(styles.PRESETS["bold"].keyword)
+    kw = {emphasis.word_key(words[1].start)}  # "people"
+    ass = captions.build_ass(words, 0.0, 7.5, s, keywords=kw)
+    events = [l for l in ass.splitlines() if l.startswith("Dialogue")]
+    # "MOST PEOPLE THINK": the keyword is coloured while every word of its line is spoken.
+    for line in events[:3]:
+        assert f"\\c{green}\\fscx{captions.KEYWORD_SCALE}" in line or f"\\c{green}\\fscx118" in line
+        assert "PEOPLE" in line
+    assert green not in events[3]
+    assert green not in captions.build_ass(words, 0.0, 7.5, s)
+    s.caption_keyword = "#FF0000"
+    assert "&H000000FF" in captions.build_ass(words, 0.0, 7.5, s, keywords=kw)
+
+
+@pytest.mark.skipif(not emphasis.available(), reason="no colour emoji font")
+def test_render_draws_emoji_above_captions(video, tmp_path):
+    words = make_segments()[0].words
+    marks = [emphasis.Mark(emphasis.word_key(words[1].start), "people", "💰")]
+    s = ClipSettings(width=360, height=640, caption_size=30, reframe=False, show_names=False)
+    plain = render.render_clip(video, 0.0, 4.0, words, tmp_path, "plain", s, marks=[])
+    fancy = render.render_clip(video, 0.0, 4.0, words, tmp_path, "fancy", s, marks=marks)
+    cx, bottom, size = captions.emoji_anchor(s, False)
+
+    def frame_at(name, t):
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(t), "-i", str(tmp_path / name),
+                              "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                             capture_output=True, check=True).stdout
+        return np.frombuffer(raw, np.uint8).reshape(640, 360, 3).astype(int)
+
+    t = words[1].start + 0.6
+    box = (slice(bottom - size, bottom), slice(cx - size // 2, cx + size // 2))
+    diff = np.abs(frame_at(fancy["video"], t)[box] - frame_at(plain["video"], t)[box]).mean()
+    assert diff > 20  # the emoji is there
+    later = words[1].start + emphasis.EMOJI_SECONDS + 0.5
+    assert np.abs(frame_at(fancy["video"], later)[box] - frame_at(plain["video"], later)[box]).mean() < 4
+
+
+def test_rerender_keeps_hand_edited_marks(finished_job):
+    wd = finished_job
+    clip = pipeline.find_clip(pipeline.load_manifest(wd), "clip_01")
+    assert clip["marks"] and not clip.get("marks_edited")  # lexicon picked some
+    words = pipeline.editor_data(wd, "clip_01")["words"]
+    key = words[5]["key"]  # "about"
+    new = pipeline.rerender(wd, "clip_01", 0.0, 4.0, marks=[{"key": key, "emoji": "🔥"}])
+    assert new["marks"] == [{"key": key, "text": "about", "emoji": "🔥"}] and new["marks_edited"]
+    again = pipeline.rerender(wd, "clip_01", 0.0, 4.5)
+    assert again["marks"] == new["marks"]
+    none = pipeline.rerender(wd, "clip_01", 0.0, 4.5, marks=[])
+    assert none["marks"] == []

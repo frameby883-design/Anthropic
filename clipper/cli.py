@@ -46,6 +46,10 @@ def main(argv: list[str] | None = None) -> int:
                    help="Active-word colour (speaker 1's colour when several speakers talk)")
     p.add_argument("--no-speaker-colors", action="store_true",
                    help="Use one highlight colour for everyone instead of one per speaker")
+    p.add_argument("--no-keywords", action="store_true", help="Don't emphasise keywords in the captions")
+    p.add_argument("--no-emoji", action="store_true", help="Don't add emoji above the captions")
+    p.add_argument("--keyword-color", dest="caption_keyword", default=None,
+                   help="Colour of emphasised keywords (default: the style's)")
     a = p.parse_args(argv)
 
     settings = ClipSettings(
@@ -56,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
         caption_style=a.caption_style, caption_font=a.caption_font,
         caption_highlight=a.caption_highlight,
         speaker_colors=not a.no_speaker_colors,
+        keywords=not a.no_keywords, emojis=not a.no_emoji, caption_keyword=a.caption_keyword,
         show_names=not a.no_names, speaker_names=[n.strip() for n in a.names.split(",")] if a.names else [],
     )
     out = a.out or DATA_DIR / "jobs" / hashlib.sha1(a.source.encode()).hexdigest()[:12]

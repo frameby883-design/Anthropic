@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass, field
 
 import anthropic
 from pydantic import BaseModel, Field
@@ -35,7 +35,16 @@ Also report each labelled speaker's name, but only when the transcript makes it 
 clear: they introduce themselves, or someone addresses or introduces them by \
 name. Otherwise leave the name empty. Never guess a name from context, voice \
 or topic. Score each clip's viral potential from 0 to 100, \
-honestly: most clips are 40-80, and only exceptional ones go above 90."""
+honestly: most clips are 40-80, and only exceptional ones go above 90.
+
+For each clip, also pick the words to emphasise in its captions: the few that \
+carry the meaning, such as numbers, names, strong verbs, surprising words and \
+the punchline. Quote each one exactly as it appears in the transcript inside \
+the clip, as a single word or a phrase of up to three words, never filler. \
+Choose about one every three to five seconds. Give an emoji only where it \
+adds something a viewer gets at a glance (💰 for money, 🤯 for a surprise), \
+for about half of them at most; otherwise leave it empty. Leave emoji out of \
+serious moments (illness, death, violence, grief), where they read as flippant."""
 
 
 class ClipChoice(BaseModel):
@@ -46,6 +55,12 @@ class ClipChoice(BaseModel):
     score: int = Field(description="Viral potential from 0 to 100")
     reason: str = Field(description="One or two sentences on why this moment works")
     hashtags: list[str] = Field(description="3 to 5 relevant hashtags, without the # sign")
+    emphasis: list[Emphasis] = Field(description="Words to emphasise in the captions, in order")
+
+
+class Emphasis(BaseModel):
+    text: str = Field(description="A word or phrase of up to 3 words, quoted exactly from the clip")
+    emoji: str = Field(description="One fitting emoji, or an empty string")
 
 
 class SpeakerName(BaseModel):
@@ -74,6 +89,7 @@ class Highlight:
     score: int
     reason: str
     hashtags: list[str]
+    emphasis: list[dict] = field(default_factory=list)  # [{"text", "emoji"}] from Claude
 
     @property
     def duration(self) -> float:
@@ -138,7 +154,9 @@ def find_highlights(segments: list[Segment], duration: float,
     raw = [
         Highlight(c.start, c.end, c.title.strip(), c.hook.strip(),
                   max(0, min(100, c.score)), c.reason.strip(),
-                  [h.lstrip("#") for h in c.hashtags])
+                  [h.lstrip("#") for h in c.hashtags],
+                  [{"text": " ".join(e.text.split())[:60], "emoji": e.emoji.strip()[:16]}
+                   for e in c.emphasis if e.text.strip()][:40])
         for c in response.parsed_output.clips
     ]
     names = {}
