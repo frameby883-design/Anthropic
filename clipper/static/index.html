@@ -82,6 +82,7 @@
       </select>
       <label for="spk">Number of speakers (0 = detect)</label>
       <input id="spk" name="num_speakers" type="number" min="0" max="10" value="0">
+      <label class="check"><input type="checkbox" name="speaker_colors" checked> A caption colour for each speaker</label>
       <label for="hl">Caption highlight colour</label>
       <input id="hl" name="caption_highlight" type="color" value="#ffe600" style="height:38px;padding:4px">
       <button class="primary" id="submit" type="submit">Get clips</button>
@@ -103,7 +104,7 @@ $("#form").addEventListener("submit", async (e) => {
   e.preventDefault();
   $("#err").textContent = "";
   const fd = new FormData(e.target);
-  for (const k of ["captions", "reframe"]) fd.set(k, e.target[k].checked ? "true" : "false");
+  for (const k of ["captions", "reframe", "speaker_colors"]) fd.set(k, e.target[k].checked ? "true" : "false");
   if (!fd.get("file")?.name) fd.delete("file");
   $("#submit").disabled = true;
   try {

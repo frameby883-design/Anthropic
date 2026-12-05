@@ -406,3 +406,42 @@ def test_real_diarization_on_two_voices(tmp_path):
     assert len({t.speaker for t in turns}) == 2
     assert [t.speaker for t in turns] == [0, 1, 0, 1]
     assert (tmp_path / "diarization.json").exists()
+
+
+# --- Per-speaker caption colours ---------------------------------------------
+
+def two_speaker_words():
+    words = make_segments()[0].words
+    for k, w in enumerate(words):
+        w.speaker = 0 if k < 5 else 1   # "Most people think success is" | "about talent. ..."
+    return words
+
+
+def highlight_colours(ass_text):
+    import re
+    return [re.search(r"\\c(&H[0-9A-F]{8})\\fscx110", l).group(1)
+            for l in ass_text.splitlines() if l.startswith("Dialogue:")]
+
+
+def test_caption_lines_break_at_speaker_changes():
+    chunks = captions.chunk_words(two_speaker_words(), 3)
+    assert all(len({w.speaker for w in c}) == 1 for c in chunks)
+    assert [w.text for w in chunks[1]] == ["success", "is"]   # cut short by the speaker change
+
+
+def test_each_speaker_gets_their_own_highlight_colour():
+    s = ClipSettings()
+    colours = highlight_colours(captions.build_ass(two_speaker_words(), 0, 7.5, s))
+    yellow, cyan = captions._ass_color("#FFE600"), captions._ass_color("#3DD5FF")
+    assert colours[:5] == [yellow] * 5 and set(colours[5:]) == {cyan}
+
+
+def test_speaker_colours_can_be_turned_off_and_follow_the_chosen_highlight():
+    words = two_speaker_words()
+    off = highlight_colours(captions.build_ass(words, 0, 7.5, ClipSettings(speaker_colors=False)))
+    assert set(off) == {captions._ass_color("#FFE600")}
+    # Choosing cyan for speaker 1 must not give speaker 2 the same colour.
+    s = ClipSettings(caption_highlight="#3DD5FF")
+    assert captions.speaker_palette(s)[:2] == ["#3DD5FF", "#FF5FA2"]
+    unlabelled = make_segments()[0].words      # no diarization: the single highlight colour
+    assert set(highlight_colours(captions.build_ass(unlabelled, 0, 7.5, s))) == {captions._ass_color("#3DD5FF")}

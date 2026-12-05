@@ -34,7 +34,10 @@ def main(argv: list[str] | None = None) -> int:
                         "speaker: never split; split: always split; single: no speaker detection")
     p.add_argument("--no-captions", action="store_true")
     p.add_argument("--font", dest="caption_font", default=d.caption_font)
-    p.add_argument("--highlight", dest="caption_highlight", default=d.caption_highlight, help="Active-word colour")
+    p.add_argument("--highlight", dest="caption_highlight", default=d.caption_highlight,
+                   help="Active-word colour (speaker 1's colour when several speakers talk)")
+    p.add_argument("--no-speaker-colors", action="store_true",
+                   help="Use one highlight colour for everyone instead of one per speaker")
     a = p.parse_args(argv)
 
     settings = ClipSettings(
@@ -43,6 +46,7 @@ def main(argv: list[str] | None = None) -> int:
         diarize=not a.no_diarize, num_speakers=a.num_speakers,
         reframe=not a.no_reframe, layout=a.layout, captions=not a.no_captions,
         caption_font=a.caption_font, caption_highlight=a.caption_highlight,
+        speaker_colors=not a.no_speaker_colors,
     )
     out = a.out or DATA_DIR / "jobs" / hashlib.sha1(a.source.encode()).hexdigest()[:12]
 

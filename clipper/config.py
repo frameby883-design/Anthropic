@@ -9,6 +9,7 @@ from pathlib import Path
 DATA_DIR = Path(os.environ.get("CLIPPER_DATA_DIR", Path.cwd() / "data"))
 MODELS_DIR = Path(os.environ.get("CLIPPER_MODELS_DIR", DATA_DIR / "models"))
 LAYOUTS = ("auto", "speaker", "split", "single")
+SPEAKER_COLORS = ("#3DD5FF", "#FF5FA2", "#7CFF6B", "#FF9F1C", "#B98CFF")
 
 
 @dataclass
@@ -52,6 +53,9 @@ class ClipSettings:
     caption_color: str = "#FFFFFF"
     caption_highlight: str = "#FFE600"
     caption_uppercase: bool = True
+    # Colour the active word by speaker when diarization found several: speaker
+    # 1 uses caption_highlight, the others take SPEAKER_COLORS in turn.
+    speaker_colors: bool = True
 
     def to_dict(self) -> dict:
         return asdict(self)

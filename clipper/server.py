@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import queue
+import re
 import shutil
 import threading
 import traceback
@@ -96,11 +97,14 @@ async def create_job(
     layout: str = Form("auto"),
     num_speakers: int = Form(0),  # 0 = work it out
     caption_highlight: str = Form("#FFE600"),
+    speaker_colors: bool = Form(True),
 ):
     if not url and not (file and file.filename):
         raise HTTPException(400, "Give a video URL or upload a file")
     if not 1 <= num_clips <= 20 or not 5 <= min_duration < max_duration <= 180:
         raise HTTPException(400, "Check the clip count and lengths")
+    if not re.fullmatch(r"#[0-9A-Fa-f]{6}", caption_highlight):
+        raise HTTPException(400, "The highlight colour must look like #RRGGBB")
     if not 0 <= num_speakers <= 10:
         raise HTTPException(400, "Number of speakers must be between 0 and 10")
     if layout not in LAYOUTS:
@@ -128,7 +132,7 @@ async def create_job(
         num_clips=num_clips, min_duration=min_duration, max_duration=max_duration,
         extra_instructions=prompt, captions=captions, reframe=reframe, layout=layout,
         num_speakers=num_speakers or None,
-        caption_highlight=caption_highlight,
+        caption_highlight=caption_highlight, speaker_colors=speaker_colors,
     )
     job = {"id": job_id, "source": source, "label": label, "status": "queued",
            "stage": "Waiting in queue", "progress": 0.0, "settings": settings.to_dict(),

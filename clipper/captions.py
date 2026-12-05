@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
-from .config import ClipSettings
+from .config import SPEAKER_COLORS, ClipSettings
 from .transcribe import Word
 
 
@@ -29,7 +29,7 @@ def _escape(text: str) -> str:
 
 
 def chunk_words(words: list[Word], max_words: int) -> list[list[Word]]:
-    """Group words into short caption lines, breaking on punctuation and pauses."""
+    """Group words into short caption lines, breaking on punctuation, pauses and speaker changes."""
     chunks: list[list[Word]] = []
     current: list[Word] = []
     for i, w in enumerate(words):
@@ -37,10 +37,17 @@ def chunk_words(words: list[Word], max_words: int) -> list[list[Word]]:
         nxt = words[i + 1] if i + 1 < len(words) else None
         ends_sentence = w.text.endswith((".", "?", "!", ","))
         long_pause = nxt is not None and nxt.start - w.end > 0.6
-        if len(current) >= max_words or ends_sentence or long_pause or nxt is None:
+        new_speaker = nxt is not None and nxt.speaker != w.speaker
+        if len(current) >= max_words or ends_sentence or long_pause or new_speaker or nxt is None:
             chunks.append(current)
             current = []
     return chunks
+
+
+def speaker_palette(settings: ClipSettings) -> list[str]:
+    """Highlight colours by speaker number: speaker 1 gets caption_highlight."""
+    first = settings.caption_highlight.upper()
+    return [first, *(c for c in SPEAKER_COLORS if c.upper() != first)]
 
 
 def build_ass(words: list[Word], clip_start: float, clip_end: float,
@@ -70,9 +77,11 @@ Style: Caption,{settings.caption_font},{settings.caption_size},{base},{base},&H0
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     clip_words = [
-        Word(max(wd.start, clip_start) - clip_start, min(wd.end, clip_end) - clip_start, wd.text)
+        Word(max(wd.start, clip_start) - clip_start, min(wd.end, clip_end) - clip_start, wd.text,
+             wd.speaker)
         for wd in words if wd.end > clip_start and wd.start < clip_end
     ]
+    palette = [_ass_color(c) for c in speaker_palette(settings)]
     events: list[str] = []
     chunks = chunk_words(clip_words, settings.caption_words_per_line)
     for ci, chunk in enumerate(chunks):
@@ -80,6 +89,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         chunk_end = chunk[-1].end
         if next_start is not None and next_start - chunk_end < 0.5:
             chunk_end = next_start  # no flicker between lines that follow each other
+        line_hi = hi
+        if settings.speaker_colors and chunk[0].speaker is not None:
+            line_hi = palette[chunk[0].speaker % len(palette)]
         for wi, word in enumerate(chunk):
             start = word.start
             end = chunk[wi + 1].start if wi + 1 < len(chunk) else chunk_end
@@ -89,7 +101,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             for wj, other in enumerate(chunk):
                 text = _escape(other.text.upper() if settings.caption_uppercase else other.text)
                 if wj == wi:
-                    parts.append(f"{{\\c{hi}\\fscx110\\fscy110}}{text}{{\\c{base}\\fscx100\\fscy100}}")
+                    parts.append(f"{{\\c{line_hi}\\fscx110\\fscy110}}{text}{{\\c{base}\\fscx100\\fscy100}}")
                 else:
                     parts.append(text)
             pop = "{\\t(0,80,\\fscx104\\fscy104)\\t(80,160,\\fscx100\\fscy100)}" if wi == 0 else ""
