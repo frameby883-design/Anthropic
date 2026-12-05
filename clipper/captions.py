@@ -5,7 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
+from . import styles
 from .config import SPEAKER_COLORS, ClipSettings
+from .styles import CaptionStyle
 from .transcribe import Word
 
 
@@ -45,9 +47,36 @@ def chunk_words(words: list[Word], max_words: int) -> list[list[Word]]:
 
 
 def speaker_palette(settings: ClipSettings) -> list[str]:
-    """Highlight colours by speaker number: speaker 1 gets caption_highlight."""
-    first = settings.caption_highlight.upper()
+    """Emphasis colours by speaker number: speaker 1 gets the style's highlight colour."""
+    first = styles.resolve(settings).highlight.upper()
     return [first, *(c for c in SPEAKER_COLORS if c.upper() != first)]
+
+
+def _word_text(word: Word, style: CaptionStyle) -> str:
+    return _escape(word.text.upper() if style.uppercase else word.text)
+
+
+def _line_text(chunk: list[Word], wi: int, style: CaptionStyle, base: str, hi: str) -> str:
+    """The text of a caption line while word `wi` is being spoken, with its emphasis."""
+    big = f"\\fscx{style.active_scale}\\fscy{style.active_scale}"
+    normal = "\\fscx100\\fscy100"
+    parts = []
+    for wj, other in enumerate(chunk):
+        text = _word_text(other, style)
+        if style.mode == "karaoke":
+            colour = hi if wj == wi else (base if wj < wi else _ass_color(style.dim))
+            scale = big if wj == wi else normal
+            parts.append(f"{{\\c{colour}{scale}}}{text}")
+        elif wj != wi or style.mode == "none":
+            parts.append(text)
+        elif style.mode == "marker":
+            # Dark text inside a thick outline of the highlight colour reads as a highlighter block.
+            pad = max(10, int(style.size * 0.2))
+            parts.append(f"{{\\c&H00141414&\\3c{hi}\\bord{pad}\\shad0{big}}}{text}"
+                         f"{{\\c{base}\\3c{_ass_color(style.outline_color)}\\bord{style.outline:g}{normal}}}")
+        else:  # "color"
+            parts.append(f"{{\\c{hi}{big}}}{text}{{\\c{base}{normal}}}")
+    return " ".join(parts)
 
 
 def build_ass(words: list[Word], clip_start: float, clip_end: float,
@@ -57,16 +86,21 @@ def build_ass(words: list[Word], clip_start: float, clip_end: float,
               speaker_half: dict[int, str] | None = None) -> str:
     """Return ASS subtitle text for the words of one clip (times relative to clip_start).
 
+    The look comes from the caption style preset (see styles.py) plus any
+    caption options set in `settings`.
     `split_at(t)` says whether the frame is split-screen at time t; captions then
     sit on the seam between the two speakers instead of in the lower third.
     `names` maps speaker numbers to names: a name tag appears when that speaker
     starts talking. `speaker_half` ("top"/"bottom") puts the tag in the speaker's
     half of a split screen.
     """
+    style = styles.resolve(settings)
     w, h = settings.width, settings.height
-    base = _ass_color(settings.caption_color)
-    hi = _ass_color(settings.caption_highlight)
-    margin_v = int(h * 0.28)  # captions sit in the lower third, clear of platform UI
+    base = _ass_color(style.color)
+    hi = _ass_color(style.highlight)
+    margin_v = int(h * style.position)  # clear of the platform's own buttons and text
+    glow = f"\\blur{style.glow}" if style.glow else ""
+    outline_colour = hi if style.glow else _ass_color(style.outline_color)
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {w}
@@ -76,8 +110,8 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Caption,{settings.caption_font},{settings.caption_size},{base},{base},&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,3,2,60,60,{margin_v},1
-Style: Name,{settings.caption_font},{int(settings.caption_size * 0.6)},&H00141414,&H00141414,{hi},&H00000000,-1,0,0,0,100,100,1,0,3,14,0,2,60,60,0,1
+Style: Caption,{style.font},{style.size},{base},{base},{outline_colour},&H80000000,-1,0,0,0,100,100,0,0,1,{style.outline:g},{style.shadow:g},2,60,60,{margin_v},1
+Style: Name,{style.font},{int(min(style.size * 0.6, 52))},&H00141414,&H00141414,{hi},&H00000000,-1,0,0,0,100,100,1,0,3,14,0,2,60,60,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -89,7 +123,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     ]
     palette = [_ass_color(c) for c in speaker_palette(settings)]
     events: list[str] = []
-    chunks = chunk_words(clip_words, settings.caption_words_per_line)
+    chunks = chunk_words(clip_words, style.words_per_line)
     for ci, chunk in enumerate(chunks):
         next_start = chunks[ci + 1][0].start if ci + 1 < len(chunks) else None
         chunk_end = chunk[-1].end
@@ -98,34 +132,32 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         line_hi = hi
         if settings.speaker_colors and chunk[0].speaker is not None:
             line_hi = palette[chunk[0].speaker % len(palette)]
+        # Glow in the speaker's colour too.
+        line_glow = f"\\3c{line_hi}{glow}" if style.glow else ""
         for wi, word in enumerate(chunk):
             start = word.start
             end = chunk[wi + 1].start if wi + 1 < len(chunk) else chunk_end
             if end <= start:
                 continue
-            parts = []
-            for wj, other in enumerate(chunk):
-                text = _escape(other.text.upper() if settings.caption_uppercase else other.text)
-                if wj == wi:
-                    parts.append(f"{{\\c{line_hi}\\fscx110\\fscy110}}{text}{{\\c{base}\\fscx100\\fscy100}}")
-                else:
-                    parts.append(text)
-            pop = "{\\t(0,80,\\fscx104\\fscy104)\\t(80,160,\\fscx100\\fscy100)}" if wi == 0 else ""
-            pos = f"{{\\an5\\pos({w // 2},{h // 2})}}" if split_at and split_at(start) else ""
+            pop = ("\\t(0,80,\\fscx104\\fscy104)\\t(80,160,\\fscx100\\fscy100)"
+                   if style.pop and wi == 0 else "")
+            pos = f"\\an5\\pos({w // 2},{h // 2})" if split_at and split_at(start) else ""
+            lead = f"{{{pos}{line_glow}{pop}}}" if (pos or line_glow or pop) else ""
             events.append(
-                f"Dialogue: 0,{_ts(start)},{_ts(end)},Caption,,0,0,0,,{pos}{pop}{' '.join(parts)}"
+                f"Dialogue: 0,{_ts(start)},{_ts(end)},Caption,,0,0,0,,"
+                f"{lead}{_line_text(chunk, wi, style, base, line_hi)}"
             )
     if settings.show_names and names:
         events += _name_tags(chunks, names, speaker_half or {}, split_at, palette, hi,
-                             clip_end - clip_start, margin_v, settings)
+                             clip_end - clip_start, margin_v, settings, style)
     return header + "\n".join(events) + "\n"
 
 
 def _name_tags(chunks: list[list[Word]], names: dict[int, str], speaker_half: dict[int, str],
                split_at, palette: list[str], hi: str, duration: float, margin_v: int,
-               settings: ClipSettings) -> list[str]:
+               settings: ClipSettings, style: CaptionStyle) -> list[str]:
     """A name tag for name_seconds whenever a named speaker starts talking."""
-    w, h, size = settings.width, settings.height, settings.caption_size
+    w, h, size = settings.width, settings.height, style.size
     tags = []
     prev = None
     starts = [c[0].start for c in chunks]

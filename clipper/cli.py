@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .config import DATA_DIR, LAYOUTS, ClipSettings
+from .styles import PRESETS
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -37,8 +38,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="auto: cut to the active speaker, split when both talk (default); "
                         "speaker: never split; split: always split; single: no speaker detection")
     p.add_argument("--no-captions", action="store_true")
-    p.add_argument("--font", dest="caption_font", default=d.caption_font)
-    p.add_argument("--highlight", dest="caption_highlight", default=d.caption_highlight,
+    p.add_argument("--style", dest="caption_style", choices=list(PRESETS), default=d.caption_style,
+                   help="Caption style preset: " + "; ".join(f"{k}: {v.label.split(': ', 1)[1]}"
+                                                             for k, v in PRESETS.items()))
+    p.add_argument("--font", dest="caption_font", default=None, help="Caption font (default: the style's)")
+    p.add_argument("--highlight", dest="caption_highlight", default=None,
                    help="Active-word colour (speaker 1's colour when several speakers talk)")
     p.add_argument("--no-speaker-colors", action="store_true",
                    help="Use one highlight colour for everyone instead of one per speaker")
@@ -49,7 +53,8 @@ def main(argv: list[str] | None = None) -> int:
         whisper_model=a.whisper_model, language=a.language, extra_instructions=a.extra_instructions,
         diarize=not a.no_diarize, num_speakers=a.num_speakers,
         reframe=not a.no_reframe, layout=a.layout, captions=not a.no_captions,
-        caption_font=a.caption_font, caption_highlight=a.caption_highlight,
+        caption_style=a.caption_style, caption_font=a.caption_font,
+        caption_highlight=a.caption_highlight,
         speaker_colors=not a.no_speaker_colors,
         show_names=not a.no_names, speaker_names=[n.strip() for n in a.names.split(",")] if a.names else [],
     )

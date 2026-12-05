@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import DATA_DIR, LAYOUTS, ClipSettings
+from .styles import PRESETS
 from .pipeline import run
 
 JOBS_DIR = DATA_DIR / "jobs"
@@ -96,7 +97,8 @@ async def create_job(
     reframe: bool = Form(True),
     layout: str = Form("auto"),
     num_speakers: int = Form(0),  # 0 = work it out
-    caption_highlight: str = Form("#FFE600"),
+    caption_style: str = Form("bold"),
+    caption_highlight: str = Form(""),  # empty = the style's colour
     speaker_colors: bool = Form(True),
     show_names: bool = Form(True),
     names: str = Form(""),  # comma-separated, in speaker order
@@ -105,8 +107,10 @@ async def create_job(
         raise HTTPException(400, "Give a video URL or upload a file")
     if not 1 <= num_clips <= 20 or not 5 <= min_duration < max_duration <= 180:
         raise HTTPException(400, "Check the clip count and lengths")
-    if not re.fullmatch(r"#[0-9A-Fa-f]{6}", caption_highlight):
+    if caption_highlight and not re.fullmatch(r"#[0-9A-Fa-f]{6}", caption_highlight):
         raise HTTPException(400, "The highlight colour must look like #RRGGBB")
+    if caption_style not in PRESETS:
+        raise HTTPException(400, f"caption_style must be one of {', '.join(PRESETS)}")
     if not 0 <= num_speakers <= 10:
         raise HTTPException(400, "Number of speakers must be between 0 and 10")
     if layout not in LAYOUTS:
@@ -134,7 +138,8 @@ async def create_job(
         num_clips=num_clips, min_duration=min_duration, max_duration=max_duration,
         extra_instructions=prompt, captions=captions, reframe=reframe, layout=layout,
         num_speakers=num_speakers or None,
-        caption_highlight=caption_highlight, speaker_colors=speaker_colors,
+        caption_style=caption_style, caption_highlight=caption_highlight or None,
+        speaker_colors=speaker_colors,
         show_names=show_names, speaker_names=[n.strip()[:40] for n in names.split(",")][:10] if names.strip() else [],
     )
     job = {"id": job_id, "source": source, "label": label, "status": "queued",
@@ -164,6 +169,11 @@ def get_file(job_id: str, path: str):
     if base not in target.parents or not target.is_file():
         raise HTTPException(404)
     return FileResponse(target)
+
+
+@app.get("/api/styles")
+def list_styles():
+    return [{"id": k, "label": v.label, "highlight": v.highlight} for k, v in PRESETS.items()]
 
 
 @app.get("/")

@@ -490,3 +490,64 @@ def test_name_tags_sit_in_the_speakers_half_of_a_split_screen():
 
 def test_resolve_names_prefers_typed_names():
     assert pipeline.resolve_names({0: "Dana", 1: "Sam"}, ["", " Samuel   L "]) == {0: "Dana", 1: "Samuel L"}
+
+
+# --- Caption style presets ----------------------------------------------------
+
+from clipper import styles
+
+
+def dialogue(ass_text, layer=0):
+    return [l for l in ass_text.splitlines() if l.startswith(f"Dialogue: {layer},")]
+
+
+def test_every_preset_renders_valid_captions():
+    words = make_segments()[0].words
+    for name, preset in styles.PRESETS.items():
+        text = captions.build_ass(words, 0, 7.5, ClipSettings(caption_style=name))
+        events = dialogue(text)
+        assert len(events) == len(words), name
+        style_line = next(l for l in text.splitlines() if l.startswith("Style: Caption,"))
+        assert style_line.split(",")[1:3] == [preset.font, str(preset.size)], name
+
+
+def test_explicit_options_override_the_preset():
+    s = ClipSettings(caption_style="minimal", caption_font="DejaVu Sans", caption_highlight="#FF0000",
+                     caption_words_per_line=2)
+    st = styles.resolve(s)
+    assert (st.font, st.highlight, st.words_per_line, st.size) == ("DejaVu Sans", "#FF0000", 2, 60)
+    assert styles.resolve(ClipSettings(caption_style="nope")) == styles.PRESETS["bold"]
+
+
+def test_preset_emphasis_modes():
+    words = make_segments()[0].words
+    build = lambda name: dialogue(captions.build_ass(words, 0, 7.5, ClipSettings(caption_style=name)))
+    yellow = captions._ass_color("#FFE600")
+    assert "\\bord16" in build("marker")[0] and "\\3c" + yellow in build("marker")[0]
+    karaoke = build("karaoke")[1]                  # second word of the first line is being spoken
+    assert captions._ass_color("#8A8F99") in karaoke and karaoke.count("\\c") == 4
+    assert all("\\c&H" not in e and "\\t(" not in e for e in build("minimal"))  # no emphasis, no pop
+    assert all(" " not in e.rsplit("}", 1)[-1] for e in build("word"))   # one word per line
+    assert "\\blur10" in build("neon")[0]
+    assert "}Most " in build("karaoke")[0] and "MOST" in build("bold")[0]   # case follows the style
+
+
+def test_speaker_colours_apply_to_each_mode():
+    words = two_speaker_words()
+    cyan = captions._ass_color("#3DD5FF")
+    for name in ("bold", "marker", "karaoke", "neon"):
+        events = dialogue(captions.build_ass(words, 0, 7.5, ClipSettings(caption_style=name)))
+        assert cyan in events[-1] and cyan not in events[0], name
+
+
+def test_server_validates_styles(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import clipper.server as server
+    monkeypatch.setattr(server, "JOBS_DIR", tmp_path)
+    with TestClient(server.app) as c:
+        ids = [s["id"] for s in c.get("/api/styles").json()]
+        assert ids == list(styles.PRESETS)
+        r = c.post("/api/jobs", data={"url": "https://example.com/v", "caption_style": "fancy"})
+        assert r.status_code == 400 and "caption_style" in r.json()["detail"]
+        r = c.post("/api/jobs", data={"url": "https://example.com/v", "caption_highlight": "red"})
+        assert r.status_code == 400

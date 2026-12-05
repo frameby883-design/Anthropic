@@ -45,16 +45,19 @@ class ClipSettings:
     #   "single"  follow the most prominent face, no speaker detection
     layout: str = "auto"
 
-    # Captions.
+    # Captions. caption_style names a preset (see styles.py: bold, marker,
+    # karaoke, minimal, neon, word); the options below override it when set,
+    # and None means "as the preset says".
     captions: bool = True
-    caption_font: str = "Inter Display"
-    caption_size: int = 84
-    caption_words_per_line: int = 3
-    caption_color: str = "#FFFFFF"
-    caption_highlight: str = "#FFE600"
-    caption_uppercase: bool = True
-    # Colour the active word by speaker when diarization found several: speaker
-    # 1 uses caption_highlight, the others take SPEAKER_COLORS in turn.
+    caption_style: str = "bold"
+    caption_font: str | None = None
+    caption_size: int | None = None
+    caption_words_per_line: int | None = None
+    caption_color: str | None = None
+    caption_highlight: str | None = None
+    caption_uppercase: bool | None = None
+    # Colour the emphasised word by speaker when diarization found several:
+    # speaker 1 uses the style's highlight, the others take SPEAKER_COLORS in turn.
     speaker_colors: bool = True
 
     # Name tags shown when a speaker starts talking. Names come from
