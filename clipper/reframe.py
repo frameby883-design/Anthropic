@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import subprocess
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -120,6 +120,7 @@ class LayoutPlan:
     bot_y: np.ndarray
     half_w: int
     half_h: int
+    speaker_sides: dict = field(default_factory=dict)  # diarized speaker -> LEFT/RIGHT
 
     @property
     def split(self) -> np.ndarray:
@@ -223,6 +224,61 @@ def _fill_unknown(labels: np.ndarray, default: int) -> np.ndarray:
     return out
 
 
+def _speaker_at(turns, t: float) -> int | None:
+    """The single speaker talking at time t, -1 if several overlap, None if nobody."""
+    active = {tr.speaker for tr in turns if tr.start <= t < tr.end}
+    if not active:
+        return None
+    return active.pop() if len(active) == 1 else -1
+
+
+def map_speakers_to_sides(turns, times: np.ndarray, visual: np.ndarray,
+                          min_votes: int = 3, agreement: float = 0.7) -> dict[int, int]:
+    """Match diarized voices to the left or right face.
+
+    A vote is a moment where lip movement clearly shows one side talking while
+    exactly one voice is heard. A voice is matched when it has at least
+    min_votes and `agreement` of them point the same way; each side takes the
+    voice with the most votes. Off-camera voices stay unmatched.
+    """
+    votes: dict[int, dict[int, int]] = {}
+    for t, lab in zip(times, visual):
+        if lab not in (LEFT, RIGHT):
+            continue
+        spk = _speaker_at(turns, t)
+        if spk is None or spk < 0:
+            continue
+        votes.setdefault(spk, {LEFT: 0, RIGHT: 0})[lab] += 1
+    candidates = []
+    for spk, v in votes.items():
+        total = v[LEFT] + v[RIGHT]
+        side = LEFT if v[LEFT] >= v[RIGHT] else RIGHT
+        if total >= min_votes and v[side] / total >= agreement:
+            candidates.append((v[side], spk, side))
+    sides: dict[int, int] = {}
+    for _, spk, side in sorted(candidates, reverse=True):
+        if side not in sides.values():
+            sides[spk] = side
+    return sides
+
+
+def _audio_labels(turns, times: np.ndarray, sides: dict[int, int], visual: np.ndarray,
+                  layout: str) -> np.ndarray:
+    """Per-sample labels from diarization, falling back to lip movement for unmatched voices."""
+    out = np.full(len(times), UNKNOWN)
+    for j, t in enumerate(times):
+        spk = _speaker_at(turns, t)
+        if spk is None:
+            continue  # silence: keep the previous decision
+        if spk == -1:
+            out[j] = SPLIT if layout == "auto" else visual[j]
+        elif spk in sides:
+            out[j] = sides[spk]
+        else:
+            out[j] = visual[j]  # a voice we couldn't place: trust the lips
+    return out
+
+
 def _require_evidence(labels: np.ndarray, min_run: int) -> np.ndarray:
     """Forget decisions that hold for fewer than min_run samples in a row.
 
@@ -292,7 +348,7 @@ def split_geometry(src_w: int, src_h: int, out_w: int, out_h: int) -> tuple[int,
 
 def plan_layout(video: Path, fps: float, src_w: int, src_h: int, crop_w: int,
                 out_w: int, out_h: int, detector: FaceDetector | None,
-                layout: str = "auto") -> LayoutPlan:
+                layout: str = "auto", turns: list | None = None) -> LayoutPlan:
     """Decide the framing of every frame.
 
     layout:
@@ -301,7 +357,13 @@ def plan_layout(video: Path, fps: float, src_w: int, src_h: int, crop_w: int,
       "speaker" - like auto, but never split: always cut to the active speaker.
       "split"   - split screen whenever two people are on camera.
       "single"  - always follow the most prominent face; no speaker detection.
+
+    turns: optional speaker turns from diarization (start, end, speaker; seconds
+    into this clip). Each voice is matched to the left or right face where lip
+    movement is clear; the audio then says who is talking, even when a face is
+    turned away, and overlapping voices give a split screen.
     """
+    sides: dict[int, int] = {}
     half_w, half_h = split_geometry(src_w, src_h, out_w, out_h)
     cap = cv2.VideoCapture(str(video))
     n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
@@ -391,6 +453,12 @@ def plan_layout(video: Path, fps: float, src_w: int, src_h: int, crop_w: int,
             elif layout == "auto":
                 pair_labels[j] = SPLIT
         pair_labels = _require_evidence(pair_labels, MIN_EVIDENCE)
+        if turns:
+            times = np.asarray(pair_idx) / fps
+            sides = map_speakers_to_sides(turns, times, pair_labels)
+            if sides:
+                pair_labels = _audio_labels(turns, times, sides, pair_labels, layout)
+                pair_labels = _require_evidence(pair_labels, MIN_EVIDENCE)
         default = SPLIT if layout == "auto" else (LEFT if m[:, 0].sum() >= m[:, 1].sum() else RIGHT)
         pair_labels = _fill_unknown(pair_labels, default)
         lookup = dict(zip(pair_idx, pair_labels))
@@ -432,7 +500,7 @@ def plan_layout(video: Path, fps: float, src_w: int, src_h: int, crop_w: int,
     clip_x = lambda a: np.clip(a, half_w / 2, src_w - half_w / 2)
     clip_y = lambda a: np.clip(a, half_h / 2, src_h - half_h / 2)
     return LayoutPlan(labels, cam, clip_x(top_x), clip_y(top_y), clip_x(bot_x), clip_y(bot_y),
-                      half_w, half_h)
+                      half_w, half_h, sides)
 
 
 def track_centres(video: Path, fps: float, src_w: int, crop_w: int,

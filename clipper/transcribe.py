@@ -15,6 +15,7 @@ class Word:
     start: float
     end: float
     text: str
+    speaker: int | None = None  # set by diarization
 
 
 @dataclass

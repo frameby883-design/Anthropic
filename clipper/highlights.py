@@ -24,7 +24,10 @@ on filler ("so", "um", "yeah, and").
 ideally a punchline, conclusion or cliffhanger.
 - is something people would share, comment on, or rewatch.
 
-You are given a transcript with timestamps in seconds. Pick clip boundaries \
+You are given a transcript with timestamps in seconds. When there are several \
+speakers, lines start with a speaker label (S1, S2, ...): use them to keep a \
+question together with its answer and to avoid cutting a speaker off \
+mid-point. Pick clip boundaries \
 from those timestamps: start at the beginning of a sentence and end at the end \
 of one. Clips must not overlap. Score each clip's viral potential from 0 to 100, \
 honestly: most clips are 40-80, and only exceptional ones go above 90."""
@@ -63,7 +66,22 @@ class Highlight:
 
 
 def format_transcript(segments: list[Segment]) -> str:
-    return "\n".join(f"[{s.start:.1f}-{s.end:.1f}] {s.text}" for s in segments)
+    """One line per segment, split where the speaker changes when speakers are known."""
+    lines = []
+    for s in segments:
+        if not s.words or all(w.speaker is None for w in s.words):
+            lines.append(f"[{s.start:.1f}-{s.end:.1f}] {s.text}")
+            continue
+        run = [s.words[0]]
+        for w in s.words[1:] + [None]:
+            if w is not None and w.speaker == run[0].speaker:
+                run.append(w)
+                continue
+            who = f"S{run[0].speaker + 1}: " if run[0].speaker is not None else ""
+            lines.append(f"[{run[0].start:.1f}-{run[-1].end:.1f}] {who}{' '.join(x.text for x in run)}")
+            if w is not None:
+                run = [w]
+    return "\n".join(lines)
 
 
 def find_highlights(segments: list[Segment], duration: float,

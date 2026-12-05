@@ -80,6 +80,8 @@
         <option value="split">Always split screen</option>
         <option value="single">Follow the main face only</option>
       </select>
+      <label for="spk">Number of speakers (0 = detect)</label>
+      <input id="spk" name="num_speakers" type="number" min="0" max="10" value="0">
       <label for="hl">Caption highlight colour</label>
       <input id="hl" name="caption_highlight" type="color" value="#ffe600" style="height:38px;padding:4px">
       <button class="primary" id="submit" type="submit">Get clips</button>
@@ -149,7 +151,7 @@ function render(job) {
         <video src="${fileUrl(job, c.video)}" poster="${c.thumbnail ? fileUrl(job, c.thumbnail) : ""}" controls preload="none" playsinline></video>
         <div class="body">
           <div class="top"><span class="score" style="background:${scoreColor(c.score)}">${c.score}</span>
-            <span style="color:var(--muted);font-size:12px">${c.duration.toFixed(0)}s · ${fmt(c.start)}–${fmt(c.end)}${c.layout && c.layout !== "single" ? " · split" : ""}${c.cuts ? ` · ${c.cuts} cuts` : ""}</span></div>
+            <span style="color:var(--muted);font-size:12px">${c.duration.toFixed(0)}s · ${fmt(c.start)}–${fmt(c.end)}${c.layout && c.layout !== "single" ? " · split" : ""}${c.cuts ? ` · ${c.cuts} cuts` : ""}${c.speakers > 1 ? ` · ${c.speakers} speakers` : ""}</span></div>
           <div class="title">${esc(c.title)}</div>
           <div class="reason">${esc(c.reason)}</div>
           <div class="tags">${c.hashtags.map((h) => "#" + esc(h)).join(" ")}</div>

@@ -23,6 +23,11 @@ class ClipSettings:
     whisper_model: str = os.environ.get("CLIPPER_WHISPER_MODEL", "small")
     language: str | None = None  # None = auto-detect
 
+    # Speaker diarization (who speaks when). Labels the transcript for Claude
+    # and helps the framing follow the active speaker.
+    diarize: bool = True
+    num_speakers: int | None = None  # None = work it out
+
     # Highlight selection with Claude.
     claude_model: str = os.environ.get("CLIPPER_CLAUDE_MODEL", "claude-opus-5-5")
     effort: str = "high"

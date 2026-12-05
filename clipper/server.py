@@ -94,12 +94,15 @@ async def create_job(
     captions: bool = Form(True),
     reframe: bool = Form(True),
     layout: str = Form("auto"),
+    num_speakers: int = Form(0),  # 0 = work it out
     caption_highlight: str = Form("#FFE600"),
 ):
     if not url and not (file and file.filename):
         raise HTTPException(400, "Give a video URL or upload a file")
     if not 1 <= num_clips <= 20 or not 5 <= min_duration < max_duration <= 180:
         raise HTTPException(400, "Check the clip count and lengths")
+    if not 0 <= num_speakers <= 10:
+        raise HTTPException(400, "Number of speakers must be between 0 and 10")
     if layout not in LAYOUTS:
         raise HTTPException(400, f"layout must be one of {', '.join(LAYOUTS)}")
 
@@ -124,6 +127,7 @@ async def create_job(
     settings = ClipSettings(
         num_clips=num_clips, min_duration=min_duration, max_duration=max_duration,
         extra_instructions=prompt, captions=captions, reframe=reframe, layout=layout,
+        num_speakers=num_speakers or None,
         caption_highlight=caption_highlight,
     )
     job = {"id": job_id, "source": source, "label": label, "status": "queued",

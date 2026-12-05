@@ -24,6 +24,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max", dest="max_duration", type=float, default=d.max_duration, help="Max clip length (s)")
     p.add_argument("--whisper-model", default=d.whisper_model, help="tiny, base, small, medium, large-v3")
     p.add_argument("--language", default=None, help="Spoken language code, e.g. en (default: detect)")
+    p.add_argument("--speakers", dest="num_speakers", type=int, default=None,
+                   help="Number of people talking, if known (default: work it out)")
+    p.add_argument("--no-diarize", action="store_true", help="Skip speaker diarization")
     p.add_argument("--prompt", dest="extra_instructions", default="", help="Extra direction for picking clips")
     p.add_argument("--no-reframe", action="store_true", help="Centre crop instead of following faces")
     p.add_argument("--layout", choices=LAYOUTS, default=d.layout,
@@ -37,6 +40,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = ClipSettings(
         num_clips=a.num_clips, min_duration=a.min_duration, max_duration=a.max_duration,
         whisper_model=a.whisper_model, language=a.language, extra_instructions=a.extra_instructions,
+        diarize=not a.no_diarize, num_speakers=a.num_speakers,
         reframe=not a.no_reframe, layout=a.layout, captions=not a.no_captions,
         caption_font=a.caption_font, caption_highlight=a.caption_highlight,
     )

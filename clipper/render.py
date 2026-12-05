@@ -28,7 +28,8 @@ def cut(source: Path, start: float, end: float, out: Path) -> Path:
 
 def render_clip(source: Path, start: float, end: float, words: list[Word],
                 out_dir: Path, name: str, settings: ClipSettings,
-                detector: FaceDetector | None = None) -> dict:
+                detector: FaceDetector | None = None, turns: list | None = None) -> dict:
+    """Render one clip. `turns` are diarized speaker turns relative to `start`."""
     out_dir.mkdir(parents=True, exist_ok=True)
     segment = cut(source, start, end, out_dir / f"{name}.segment.mp4")
     info = probe(segment)
@@ -38,7 +39,7 @@ def render_clip(source: Path, start: float, end: float, words: list[Word],
     plan: LayoutPlan | None = None
     if settings.reframe and crop_w < src_w:
         plan = plan_layout(segment, fps, src_w, src_h, crop_w, settings.width, settings.height,
-                           detector or FaceDetector(), settings.layout)
+                           detector or FaceDetector(), settings.layout, turns)
 
     ass_name = f"{name}.ass"
     if settings.captions:

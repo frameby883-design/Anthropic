@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from pathlib import Path
 from typing import Callable
 
 from . import ingest
 from .config import ClipSettings
+from .diarize import clip_turns, diarize, label_words
 from .highlights import find_highlights
 from .reframe import FaceDetector
 from .render import render_clip
 from .transcribe import transcribe, words_between
+
+log = logging.getLogger(__name__)
 
 Progress = Callable[[str, float], None]  # (stage message, overall fraction 0..1)
 
@@ -31,10 +35,21 @@ def run(source: str, workdir: Path, settings: ClipSettings,
     report("Transcribing", 0.05)
     segments = transcribe(
         video, workdir, settings.whisper_model, settings.language,
-        on_progress=lambda f: report("Transcribing", 0.05 + 0.45 * f),
+        on_progress=lambda f: report("Transcribing", 0.05 + 0.4 * f),
     )
 
-    report("Finding the best moments with Claude", 0.5)
+    turns = []
+    if settings.diarize and segments:
+        report("Identifying speakers", 0.45)
+        try:
+            turns = diarize(video, workdir, settings.num_speakers,
+                            on_progress=lambda f: report("Identifying speakers", 0.45 + 0.08 * f))
+            label_words(segments, turns)
+        except Exception as exc:  # optional step: carry on without speaker labels
+            log.warning("Speaker diarization failed, continuing without it: %s", exc)
+            turns = []
+
+    report("Finding the best moments with Claude", 0.54)
     highlights = find_highlights(segments, info["duration"], settings)
     if not highlights:
         raise RuntimeError("No clip-worthy moments were found.")
@@ -45,11 +60,13 @@ def run(source: str, workdir: Path, settings: ClipSettings,
         report(f"Rendering clip {i} of {len(highlights)}", 0.6 + 0.4 * (i - 1) / len(highlights))
         words = words_between(segments, h.start, h.end)
         files = render_clip(video, h.start, h.end, words, workdir / "clips",
-                            f"clip_{i:02d}", settings, detector)
+                            f"clip_{i:02d}", settings, detector,
+                            clip_turns(turns, h.start, h.end) if turns else None)
         clips.append({
             **h.to_dict(),
             "duration": round(h.duration, 2),
             "transcript": " ".join(w.text for w in words),
+            "speakers": len({w.speaker for w in words if w.speaker is not None}),
             "layout": files.pop("layout"),
             "cuts": files.pop("cuts"),
             **{k: f"clips/{v}" if v else None for k, v in files.items()},
@@ -60,6 +77,7 @@ def run(source: str, workdir: Path, settings: ClipSettings,
         "duration": info["duration"],
         "created": time.time(),
         "settings": settings.to_dict(),
+        "num_speakers": len({t.speaker for t in turns}),
         "clips": sorted(clips, key=lambda c: c["score"], reverse=True),
     }
     (workdir / "clips.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False))

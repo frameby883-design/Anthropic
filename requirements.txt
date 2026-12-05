@@ -7,6 +7,7 @@ yt-dlp
 fastapi
 uvicorn[standard]
 python-multipart
+sherpa-onnx>=1.12
 # tests
 pytest
 httpx

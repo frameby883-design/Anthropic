@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from clipper import captions, highlights, pipeline, reframe, render
+from clipper import captions, diarize, highlights, pipeline, reframe, render
 from clipper.config import ClipSettings
 from clipper.highlights import ClipChoice, ClipChoices, Highlight
 from clipper.transcribe import Segment, Word
@@ -143,6 +143,7 @@ def test_render_clip_outputs_vertical_video(video, tmp_path):
 def test_full_pipeline_with_fakes(video, tmp_path, monkeypatch):
     segs = make_segments()
     monkeypatch.setattr(pipeline, "transcribe", lambda *a, **k: segs)
+    monkeypatch.setattr(pipeline, "diarize", lambda *a, **k: [diarize.Turn(0.0, 3.6, 0), diarize.Turn(3.7, 7.5, 1)])
     monkeypatch.setattr(pipeline, "find_highlights", lambda segments, dur, settings: [
         Highlight(0.0, 3.5, "First", "Most people", 81, "Hook", ["a"]),
         Highlight(3.8, 7.0, "Second", "It is not", 64, "Payoff", ["b"]),
@@ -156,6 +157,7 @@ def test_full_pipeline_with_fakes(video, tmp_path, monkeypatch):
         assert (tmp_path / c["video"]).exists()
     assert json.loads((tmp_path / "clips.json").read_text())["clips"][0]["score"] == 81
     assert stages[-1] == ("Done", 1.0)
+    assert manifest["num_speakers"] == 2 and manifest["clips"][0]["speakers"] >= 1
     fracs = [f for _, f in stages]
     assert fracs == sorted(fracs)
 
@@ -323,3 +325,84 @@ def test_mouth_activity_ignores_head_motion():
     lips = a.copy()
     lips[60:80, 30:70] = rng.integers(0, 255, (20, 40), dtype=np.uint8)
     assert reframe.mouth_activity(a, lips, face) > 20
+
+
+# --- Speaker diarization -------------------------------------------------------
+
+T = diarize.Turn
+
+
+def test_label_words_and_speaker_tagged_transcript():
+    segs = make_segments()          # 14 words, 0.5 s apart
+    diarize.label_words(segs, [T(0.0, 2.9, 0), T(3.1, 7.0, 1)])
+    speakers = [w.speaker for w in segs[0].words]
+    assert speakers[:5] == [0] * 5 and speakers[-5:] == [1] * 5
+    text = highlights.format_transcript(segs)
+    lines = text.splitlines()
+    assert len(lines) == 2 and lines[0].split("] ")[1].startswith("S1: Most")
+    assert lines[1].split("] ")[1].startswith("S2: ")
+
+
+def test_transcript_without_speakers_is_unchanged():
+    assert highlights.format_transcript(make_segments()).count("S1:") == 0
+
+
+def test_clip_turns_are_relative_and_trimmed():
+    out = diarize.clip_turns([T(0, 5, 0), T(5, 10, 1), T(12, 14, 0)], 4.0, 11.0)
+    assert [(t.start, t.end, t.speaker) for t in out] == [(0.0, 1.0, 0), (1.0, 6.0, 1)]
+
+
+def test_map_speakers_to_sides():
+    L, R, S = reframe.LEFT, reframe.RIGHT, reframe.SPLIT
+    turns = [T(0, 4, 0), T(4, 8, 1), T(8, 10, 2)]   # speaker 2 is off camera
+    times = np.arange(0, 10, 0.5)
+    visual = np.array([L] * 8 + [R] * 8 + [S] * 4)
+    assert reframe.map_speakers_to_sides(turns, times, visual) == {0: L, 1: R}
+    # Too little evidence: nothing is mapped.
+    assert reframe.map_speakers_to_sides(turns, times[:2], visual[:2]) == {}
+
+
+def test_diarization_follows_a_speaker_who_turns_away(tmp_path):
+    # Left talks (lips visible), then right, then left again but turned away: no lip movement.
+    who = lambda t: {"L"} if t < 3 else ({"R"} if t < 6 else set())
+    v = talking_video(tmp_path / "away.mp4", who, seconds=9.0)
+    visual_only = plan_for(v)
+    assert visual_only.labels[-30] != reframe.LEFT        # lips alone can't tell
+    turns = [T(0.0, 3.0, 0), T(3.0, 6.0, 1), T(6.0, 9.0, 0)]
+    plan = reframe.plan_layout(v, FPS, W, H, 202, 1080, 1920, TwoFaces(), "auto", turns)
+    assert plan.speaker_sides == {0: reframe.LEFT, 1: reframe.RIGHT}
+    assert plan.labels[-30] == reframe.LEFT
+    assert plan.speaker_cuts == 2
+
+
+def test_overlapping_voices_split_the_screen(tmp_path):
+    v = talking_video(tmp_path / "overlap.mp4", lambda t: {"L"} if t < 3 else {"R"} if t < 6 else set(),
+                      seconds=9.0)
+    turns = [T(0.0, 3.0, 0), T(3.0, 6.0, 1), T(6.0, 9.0, 0), T(6.0, 9.0, 1)]
+    plan = reframe.plan_layout(v, FPS, W, H, 202, 1080, 1920, TwoFaces(), "auto", turns)
+    assert plan.labels[-30] == reframe.SPLIT
+    speaker = reframe.plan_layout(v, FPS, W, H, 202, 1080, 1920, TwoFaces(), "speaker", turns)
+    assert reframe.SPLIT not in speaker.labels
+
+
+@pytest.mark.skipif(not __import__("os").environ.get("CLIPPER_NETWORK_TESTS"),
+                    reason="downloads the diarization models; set CLIPPER_NETWORK_TESTS=1")
+def test_real_diarization_on_two_voices(tmp_path):
+    lines = [("awb", "I have been building companies for twenty years and the lesson is simple."),
+             ("slt", "That sounds harsh though. Do you really believe that?"),
+             ("awb", "Absolutely. Keeping the wrong person hurts everyone else on the team."),
+             ("slt", "Okay, so how do you know when it is time to let someone go?")]
+    parts = []
+    for k, (voice, text) in enumerate(lines):
+        part = tmp_path / f"{k}.wav"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", f"flite=text='{text}':voice={voice}",
+                        "-ar", "16000", "-ac", "1", str(part)], check=True)
+        parts.append(part)
+    (tmp_path / "list.txt").write_text("".join(f"file '{p}'\n" for p in parts))
+    audio = tmp_path / "convo.wav"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i",
+                    str(tmp_path / "list.txt"), str(audio)], check=True)
+    turns = diarize.diarize(audio, tmp_path)
+    assert len({t.speaker for t in turns}) == 2
+    assert [t.speaker for t in turns] == [0, 1, 0, 1]
+    assert (tmp_path / "diarization.json").exists()
