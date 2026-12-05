@@ -35,6 +35,17 @@ def extract_audio(video: Path, out: Path) -> Path:
     return out
 
 
+def read_wav(path: Path):
+    """16-bit PCM WAV -> float32 samples in [-1, 1]."""
+    import wave
+    import numpy as np
+    with wave.open(str(path), "rb") as wav:
+        if wav.getsampwidth() != 2:
+            raise ValueError("expected 16-bit PCM audio")
+        data = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
+    return data.astype(np.float32) / 32768.0
+
+
 def transcribe(video: Path, workdir: Path, model_size: str = "small",
                language: str | None = None, on_progress=None) -> list[Segment]:
     """Transcribe `video`, caching the result in workdir/transcript.json."""
@@ -55,8 +66,10 @@ def transcribe(video: Path, workdir: Path, model_size: str = "small",
         compute_type="float16" if device == "cuda" else "int8",
         download_root=str(MODELS_DIR / "whisper"),
     )
+    # Hand Whisper the samples ffmpeg already decoded, rather than a path:
+    # its own decoder (PyAV) breaks whenever PyAV and faster-whisper versions drift apart.
     raw_segments, info = model.transcribe(
-        str(audio), language=language, word_timestamps=True, vad_filter=True,
+        read_wav(audio), language=language, word_timestamps=True, vad_filter=True,
     )
     segments: list[Segment] = []
     for seg in raw_segments:
