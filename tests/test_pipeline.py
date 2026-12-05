@@ -199,7 +199,10 @@ def test_plan_ignores_flicker_and_respects_forced_layouts(video):
     single = reframe.plan_layout(video, 30.0, 1280, 720, 404, 1080, 1920, TwoThenOne(1280), "single")
     assert single.kind == "single"
     forced = reframe.plan_layout(video, 30.0, 1280, 720, 404, 1080, 1920, TwoThenOne(1280), "split")
-    assert forced.kind == "split"
+    assert forced.kind == "mixed"  # split while both are on camera, single after
+    always = reframe.plan_layout(video, 30.0, 1280, 720, 404, 1080, 1920,
+                                 TwoThenOne(1280, n_two=999), "split")
+    assert always.kind == "split"
     alone = reframe.plan_layout(video, 30.0, 1280, 720, 404, 1080, 1920, MovingFace(1280), "split")
     assert alone.kind == "single"  # never split with only one person on camera
 
@@ -223,4 +226,100 @@ def test_render_split_clip(video, tmp_path):
     img = cv2.imread(str(frame))
     assert img.shape[:2] == (960, 540)
     assert img[479:481].mean() < 30      # dark divider on the seam
+    assert files["cuts"] == 1
     assert img[200].mean() > 20 and img[700].mean() > 20
+
+
+# --- Active-speaker detection -------------------------------------------------
+
+W, H, FPS = 640, 360, 30
+LEFT_MOUTH, RIGHT_MOUTH = (100, 220, 160, 250), (480, 220, 540, 250)
+
+
+def talking_video(path: Path, who, seconds: float = 8.0, silent=None) -> Path:
+    """Two still 'faces'; who(t) returns which mouths move at time t: a set of 'L'/'R'.
+
+    silent(t) -> True mutes the audio at time t.
+    """
+    rng = np.random.default_rng(0)
+    n = int(seconds * FPS)
+    base = np.full((H, W, 3), 90, np.uint8)
+    proc = subprocess.Popen(
+        ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}",
+         "-r", str(FPS), "-i", "-", "-f", "lavfi", "-i", f"sine=frequency=300:duration={seconds}",
+         "-af", f"volume='if({silent},0,1)':eval=frame" if silent else "anull",
+         "-shortest", "-c:v", "libx264", "-qp", "0", "-c:a", "aac", str(path)],
+        stdin=subprocess.PIPE)
+    for k in range(n):
+        frame = base.copy()
+        talking = who(k / FPS)
+        for side, (x0, y0, x1, y1) in (("L", LEFT_MOUTH), ("R", RIGHT_MOUTH)):
+            if side in talking:
+                frame[y0:y1, x0:x1] = rng.integers(0, 255, (y1 - y0, x1 - x0, 1), dtype=np.uint8)
+        proc.stdin.write(frame.tobytes())
+    proc.stdin.close()
+    assert proc.wait() == 0
+    return path
+
+
+class TwoFaces:
+    """Fake detector: two faces with mouth boxes, always on camera."""
+    net = True
+
+    def faces(self, frame):
+        def face(mouth):
+            x0, y0, x1, y1 = mouth
+            cx = (x0 + x1) / 2
+            return (cx, 200.0, 120.0 * 150, 0.9, mouth, (cx - 60, 120, cx + 60, 270))
+        return [face(LEFT_MOUTH), face(RIGHT_MOUTH)]
+
+
+def plan_for(path, layout="auto"):
+    return reframe.plan_layout(path, FPS, W, H, 202, 1080, 1920, TwoFaces(), layout)
+
+
+def test_cuts_to_whoever_is_talking(tmp_path):
+    v = talking_video(tmp_path / "turns.mp4", lambda t: {"L"} if t < 4 else {"R"})
+    plan = plan_for(v)
+    assert plan.kind == "single"                       # one person talks at a time: no split
+    assert (plan.labels[:100] == reframe.LEFT).all()
+    assert (plan.labels[-80:] == reframe.RIGHT).all()
+    assert plan.speaker_cuts == 1
+    switch = int(np.flatnonzero(np.diff(plan.labels))[0])
+    assert abs(switch - 4 * FPS) < FPS                 # within a second of the real change
+    assert abs(plan.cam[50] - 130) < 3 and abs(plan.cam[-30] - 510) < 3
+    assert abs(plan.cam[switch + 1] - plan.cam[switch]) > 300  # a cut, not a pan
+
+
+def test_splits_when_both_talk_unless_speaker_mode(tmp_path):
+    v = talking_video(tmp_path / "both.mp4", lambda t: {"L", "R"})
+    assert plan_for(v).kind == "split"
+    speaker = plan_for(v, "speaker")
+    assert speaker.kind == "single" and speaker.speaker_cuts == 0
+
+
+def test_silence_keeps_the_last_speaker(tmp_path):
+    # Left talks, then silence with lips still moving on the right (e.g. chewing), then left again.
+    v = talking_video(tmp_path / "pause.mp4",
+                      lambda t: {"L"} if t < 3 or t >= 5.5 else {"R"},
+                      silent="between(t,3,5.5)")
+    plan = plan_for(v)
+    assert (plan.labels == reframe.LEFT).all()
+
+
+def test_fill_unknown():
+    U, L, R = reframe.UNKNOWN, reframe.LEFT, reframe.RIGHT
+    out = reframe._fill_unknown(np.array([U, U, L, U, R, U]), reframe.SPLIT)
+    assert out.tolist() == [L, L, L, L, R, R]
+    assert reframe._fill_unknown(np.array([U, U]), reframe.SPLIT).tolist() == [reframe.SPLIT] * 2
+
+
+def test_mouth_activity_ignores_head_motion():
+    rng = np.random.default_rng(1)
+    a = rng.integers(0, 255, (100, 100), dtype=np.uint8)
+    b = np.roll(a, 3, axis=1)  # the whole head moved
+    face = (50, 50, 1, 1, (30, 60, 70, 80), (10, 10, 90, 90))
+    assert reframe.mouth_activity(a, b, face) < 0.3 * reframe._region_motion(a, b, face[4])
+    lips = a.copy()
+    lips[60:80, 30:70] = rng.integers(0, 255, (20, 40), dtype=np.uint8)
+    assert reframe.mouth_activity(a, lips, face) > 20

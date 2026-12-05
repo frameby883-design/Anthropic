@@ -8,6 +8,7 @@ from pathlib import Path
 
 DATA_DIR = Path(os.environ.get("CLIPPER_DATA_DIR", Path.cwd() / "data"))
 MODELS_DIR = Path(os.environ.get("CLIPPER_MODELS_DIR", DATA_DIR / "models"))
+LAYOUTS = ("auto", "speaker", "split", "single")
 
 
 @dataclass
@@ -31,8 +32,11 @@ class ClipSettings:
     width: int = 1080
     height: int = 1920
     reframe: bool = True  # follow faces; False = plain center crop
-    # "auto" splits the screen when two people are on camera and too far apart
-    # for one crop; "single" never splits; "split" always does when two are found.
+    # With two people on camera, too far apart for one crop:
+    #   "auto"    cut to whoever is talking; split screen when both talk or unclear
+    #   "speaker" always cut to the active speaker, never split
+    #   "split"   always split screen
+    #   "single"  follow the most prominent face, no speaker detection
     layout: str = "auto"
 
     # Captions.

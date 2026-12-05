@@ -75,9 +75,10 @@
       <label class="check"><input type="checkbox" name="reframe" checked> Follow faces when cropping</label>
       <label for="layout">Two-speaker layout</label>
       <select id="layout" name="layout">
-        <option value="auto" selected>Auto: split screen when both are on camera</option>
-        <option value="single">Always one speaker</option>
+        <option value="auto" selected>Auto: cut to whoever is talking, split when both talk</option>
+        <option value="speaker">Always cut to the active speaker</option>
         <option value="split">Always split screen</option>
+        <option value="single">Follow the main face only</option>
       </select>
       <label for="hl">Caption highlight colour</label>
       <input id="hl" name="caption_highlight" type="color" value="#ffe600" style="height:38px;padding:4px">
@@ -148,7 +149,7 @@ function render(job) {
         <video src="${fileUrl(job, c.video)}" poster="${c.thumbnail ? fileUrl(job, c.thumbnail) : ""}" controls preload="none" playsinline></video>
         <div class="body">
           <div class="top"><span class="score" style="background:${scoreColor(c.score)}">${c.score}</span>
-            <span style="color:var(--muted);font-size:12px">${c.duration.toFixed(0)}s · ${fmt(c.start)}–${fmt(c.end)}${c.layout && c.layout !== "single" ? " · split" : ""}</span></div>
+            <span style="color:var(--muted);font-size:12px">${c.duration.toFixed(0)}s · ${fmt(c.start)}–${fmt(c.end)}${c.layout && c.layout !== "single" ? " · split" : ""}${c.cuts ? ` · ${c.cuts} cuts` : ""}</span></div>
           <div class="title">${esc(c.title)}</div>
           <div class="reason">${esc(c.reason)}</div>
           <div class="tags">${c.hashtags.map((h) => "#" + esc(h)).join(" ")}</div>

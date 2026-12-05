@@ -7,7 +7,7 @@ import hashlib
 import sys
 from pathlib import Path
 
-from .config import DATA_DIR, ClipSettings
+from .config import DATA_DIR, LAYOUTS, ClipSettings
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -26,8 +26,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--language", default=None, help="Spoken language code, e.g. en (default: detect)")
     p.add_argument("--prompt", dest="extra_instructions", default="", help="Extra direction for picking clips")
     p.add_argument("--no-reframe", action="store_true", help="Centre crop instead of following faces")
-    p.add_argument("--layout", choices=["auto", "single", "split"], default=d.layout,
-                   help="auto: split the screen when two speakers are far apart (default)")
+    p.add_argument("--layout", choices=LAYOUTS, default=d.layout,
+                   help="auto: cut to the active speaker, split when both talk (default); "
+                        "speaker: never split; split: always split; single: no speaker detection")
     p.add_argument("--no-captions", action="store_true")
     p.add_argument("--font", dest="caption_font", default=d.caption_font)
     p.add_argument("--highlight", dest="caption_highlight", default=d.caption_highlight, help="Active-word colour")

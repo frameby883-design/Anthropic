@@ -11,7 +11,7 @@ import numpy as np
 from .captions import write_ass
 from .config import ClipSettings
 from .ingest import probe
-from .reframe import FaceDetector, LayoutPlan, crop_geometry, plan_layout
+from .reframe import SPLIT, FaceDetector, LayoutPlan, crop_geometry, plan_layout
 from .transcribe import Word
 
 
@@ -71,7 +71,7 @@ def render_clip(source: Path, start: float, end: float, words: list[Word],
                 break
             if plan is not None:
                 j = min(k, len(plan.cam) - 1)
-                if plan.split[j]:
+                if plan.labels[j] == SPLIT:
                     out = _split_frame(frame, plan, j, settings.width, settings.height)
                 else:
                     out = _window(frame, plan.cam[j], src_h / 2, crop_w, crop_h,
@@ -97,7 +97,8 @@ def render_clip(source: Path, start: float, end: float, words: list[Word],
     segment.unlink(missing_ok=True)
     return {"video": out_name, "thumbnail": thumb.name if thumb.exists() else None,
             "subtitles": ass_name if settings.captions else None,
-            "layout": plan.kind if plan is not None else "single"}
+            "layout": plan.kind if plan is not None else "single",
+            "cuts": plan.speaker_cuts if plan is not None else 0}
 
 
 def _window(frame, cx: float, cy: float, w: int, h: int, out_w: int, out_h: int):

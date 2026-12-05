@@ -18,7 +18,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from .config import DATA_DIR, ClipSettings
+from .config import DATA_DIR, LAYOUTS, ClipSettings
 from .pipeline import run
 
 JOBS_DIR = DATA_DIR / "jobs"
@@ -100,8 +100,8 @@ async def create_job(
         raise HTTPException(400, "Give a video URL or upload a file")
     if not 1 <= num_clips <= 20 or not 5 <= min_duration < max_duration <= 180:
         raise HTTPException(400, "Check the clip count and lengths")
-    if layout not in ("auto", "single", "split"):
-        raise HTTPException(400, "layout must be auto, single or split")
+    if layout not in LAYOUTS:
+        raise HTTPException(400, f"layout must be one of {', '.join(LAYOUTS)}")
 
     job_id = uuid.uuid4().hex[:12]
     workdir = JOBS_DIR / job_id
