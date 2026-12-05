@@ -66,6 +66,15 @@ class ClipSettings:
     emojis: bool = True
     caption_keyword: str | None = None  # keyword colour; None = the style's
 
+    # B-roll: full-screen cutaways from the media library (and Pexels when
+    # PEXELS_API_KEY is set) while the speaker describes something visual.
+    broll: bool = True
+    # Music bed: a library track chosen by mood, ducked under the voice.
+    music: bool = True
+    music_volume: float = 0.18          # level of the bed before ducking (1.0 = as recorded)
+    music_mood: str | None = None       # force a mood for every clip; None = Claude's pick
+    music_track: str | None = None      # force one track (path under library/music)
+
     # Name tags shown when a speaker starts talking. Names come from
     # speaker_names (in speaker order; "" = let Claude find it) or, where the
     # video makes them clear, from Claude.

@@ -44,7 +44,16 @@ the clip, as a single word or a phrase of up to three words, never filler. \
 Choose about one every three to five seconds. Give an emoji only where it \
 adds something a viewer gets at a glance (💰 for money, 🤯 for a surprise), \
 for about half of them at most; otherwise leave it empty. Leave emoji out of \
-serious moments (illness, death, violence, grief), where they read as flippant."""
+serious moments (illness, death, violence, grief), where they read as flippant.
+
+Suggest B-roll for each clip: short cutaways shown full screen while the \
+speaker describes something concrete and visual (a place, an object, an \
+activity), never during the first two seconds, and at most one every eight \
+seconds. Give each a start and end in video seconds (1.5 to 4 seconds long) \
+and a 1-3 word stock-footage search query for what to show ("city traffic", \
+"counting money"). Leave the list empty when the clip is about feelings or \
+ideas with nothing concrete to show. Also pick a music mood for the clip's \
+background bed, or "none" for serious moments where music would be out of place."""
 
 
 class ClipChoice(BaseModel):
@@ -56,11 +65,20 @@ class ClipChoice(BaseModel):
     reason: str = Field(description="One or two sentences on why this moment works")
     hashtags: list[str] = Field(description="3 to 5 relevant hashtags, without the # sign")
     emphasis: list[Emphasis] = Field(description="Words to emphasise in the captions, in order")
+    broll: list[BrollCue] = Field(description="B-roll cutaways inside the clip; may be empty")
+    music_mood: str = Field(description="One of: upbeat, chill, inspiring, dramatic, funny, "
+                                        "emotional, tense, none")
 
 
 class Emphasis(BaseModel):
     text: str = Field(description="A word or phrase of up to 3 words, quoted exactly from the clip")
     emoji: str = Field(description="One fitting emoji, or an empty string")
+
+
+class BrollCue(BaseModel):
+    start: float = Field(description="Cutaway start, in seconds from the start of the video")
+    end: float = Field(description="Cutaway end, in seconds from the start of the video")
+    query: str = Field(description="1-3 word stock footage search query for what to show")
 
 
 class SpeakerName(BaseModel):
@@ -90,6 +108,8 @@ class Highlight:
     reason: str
     hashtags: list[str]
     emphasis: list[dict] = field(default_factory=list)  # [{"text", "emoji"}] from Claude
+    broll: list[dict] = field(default_factory=list)     # [{"start", "end", "query"}], video time
+    music_mood: str = ""                                 # a media.MOODS entry, "none" or "" (unknown)
 
     @property
     def duration(self) -> float:
@@ -156,7 +176,10 @@ def find_highlights(segments: list[Segment], duration: float,
                   max(0, min(100, c.score)), c.reason.strip(),
                   [h.lstrip("#") for h in c.hashtags],
                   [{"text": " ".join(e.text.split())[:60], "emoji": e.emoji.strip()[:16]}
-                   for e in c.emphasis if e.text.strip()][:40])
+                   for e in c.emphasis if e.text.strip()][:40],
+                  [{"start": b.start, "end": b.end, "query": " ".join(b.query.split())[:40]}
+                   for b in c.broll if b.query.strip() and b.end > b.start][:20],
+                  _mood(c.music_mood))
         for c in response.parsed_output.clips
     ]
     names = {}
@@ -165,6 +188,12 @@ def find_highlights(segments: list[Segment], duration: float,
         if name and label.startswith("S") and label[1:].isdigit() and int(label[1:]) >= 1:
             names[int(label[1:]) - 1] = name
     return Selection(refine(raw, segments, duration, settings), names)
+
+
+def _mood(value: str) -> str:
+    from .media import MOODS
+    value = value.strip().lower()
+    return value if value in MOODS or value == "none" else ""
 
 
 def refine(clips: list[Highlight], segments: list[Segment], duration: float,

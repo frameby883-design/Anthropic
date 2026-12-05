@@ -14,7 +14,7 @@ from .diarize import Turn, clip_turns, diarize, label_words
 from .highlights import find_highlights
 from .reframe import FaceDetector
 from .render import render_clip
-from . import emphasis
+from . import emphasis, media
 from .transcribe import Segment, Word, transcribe, word_key, words_between
 from .transcribe import load as load_transcript
 
@@ -68,11 +68,12 @@ def run(source: str, workdir: Path, settings: ClipSettings,
         raise RuntimeError("No clip-worthy moments were found.")
 
     detector = FaceDetector() if settings.reframe else None
+    library = media.Library.load()
     clips = []
     for i, h in enumerate(highlights, 1):
         report(f"Rendering clip {i} of {len(highlights)}", 0.6 + 0.4 * (i - 1) / len(highlights))
         clips.append(_render_one(video, workdir, f"clip_{i:02d}", 0, h.start, h.end,
-                                 h.to_dict(), segments, turns, names, settings, detector))
+                                 h.to_dict(), segments, turns, names, settings, detector, library))
 
     manifest = {
         "source": source,
@@ -119,13 +120,17 @@ def apply_corrections(segments: list[Segment], corrections: dict[str, str]) -> l
 
 def _render_one(video: Path, workdir: Path, clip_id: str, version: int, start: float, end: float,
                 meta: dict, segments: list[Segment], turns: list, names: dict[int, str],
-                settings: ClipSettings, detector) -> dict:
+                settings: ClipSettings, detector, library: media.Library | None = None) -> dict:
     """Render one clip and return its manifest entry."""
+    library = library or media.Library.load()
     words = words_between(segments, start, end)
     name = clip_id if version == 0 else f"{clip_id}.v{version}"
     marks = emphasis.marks_for_clip(words, meta, end - start)
+    shots = _shots(meta, marks, words, start, end, settings, library)
+    track = _track(meta, settings, library, f"{video.name}/{clip_id}")
     files = render_clip(video, start, end, words, workdir / "clips", name, settings, detector,
-                        clip_turns(turns, start, end) if turns else None, names, marks)
+                        clip_turns(turns, start, end) if turns else None, names, marks,
+                        shots, track.path if track else None)
     speakers = sorted({w.speaker for w in words if w.speaker is not None})
     return {
         **meta,
@@ -138,10 +143,45 @@ def _render_one(video: Path, workdir: Path, clip_id: str, version: int, start: f
         "speakers": len(speakers),
         "speaker_names": [names[s] for s in speakers if s in names],
         "marks": [m.to_dict() for m in marks],
+        "broll_shots": [sh.to_dict(library.root / "broll") for sh in shots],
+        "music": track.path.relative_to(library.root / "music").as_posix() if track else None,
         "layout": files.pop("layout"),
         "cuts": files.pop("cuts"),
         **{k: f"clips/{v}" if v else None for k, v in files.items()},
     }
+
+
+def _shots(meta: dict, marks: list, words: list[Word], start: float, end: float,
+           settings: ClipSettings, library: media.Library) -> list[media.Shot]:
+    """B-roll for a clip: Claude's cues, or else keywords that the library has footage for."""
+    wanted = meta["broll_on"] if meta.get("broll_on") is not None else settings.broll
+    if not wanted or not library.broll and not _pexels():
+        return []
+    cues = meta.get("broll") or media.cues_from_marks(
+        marks, {word_key(w.start): w for w in words}, library)
+    return media.plan_shots(cues, start, end, library)
+
+
+def _pexels() -> bool:
+    import os
+    return bool(os.environ.get("PEXELS_API_KEY"))
+
+
+def _track(meta: dict, settings: ClipSettings, library: media.Library, seed: str):
+    """The music bed for a clip: the clip's choice, the project's track, or one for its mood."""
+    choice = meta.get("music_choice")
+    if choice == "none":
+        return None
+    if choice:
+        return library.track(choice)
+    if not settings.music:
+        return None
+    if settings.music_track:
+        return library.track(settings.music_track)
+    mood = settings.music_mood or meta.get("music_mood") or None
+    if mood == "none":
+        return None
+    return library.pick_music(mood, seed)
 
 
 def load_manifest(workdir: Path) -> dict:
@@ -220,7 +260,8 @@ def editor_data(workdir: Path, clip_id: str, pad: float = 60.0) -> dict:
 def rerender(workdir: Path, clip_id: str, start: float, end: float, *, title: str | None = None,
              caption_style: str | None = None, layout: str | None = None,
              corrections: dict[str, str] | None = None,
-             marks: list[dict] | None = None) -> dict:
+             marks: list[dict] | None = None, broll: str | None = None,
+             music: str | None = None) -> dict:
     """Re-render one clip after an edit and update the manifest. Returns the new clip entry.
 
     Corrections are saved for the whole video, so they also apply to clips
@@ -228,7 +269,10 @@ def rerender(workdir: Path, clip_id: str, start: float, end: float, *, title: st
     for this clip only ("" goes back to the project's). `marks`
     ([{"key", "emoji"}]) replaces the clip's emphasised words and emoji;
     without it they are worked out again for the new range, unless they were
-    edited by hand before.
+    edited by hand before. `broll` ("on", "off", or "" for the project's
+    setting) turns B-roll on or off for this clip;
+    `music` picks its bed: a track under library/music, "none", or "" for
+    the automatic choice.
     """
     manifest = load_manifest(workdir)
     clip = find_clip(manifest, clip_id)
@@ -254,13 +298,18 @@ def rerender(workdir: Path, clip_id: str, start: float, end: float, *, title: st
 
     segments, turns = _speech(workdir, manifest)
     names = {int(k[1:]) - 1: v for k, v in manifest.get("speaker_names", {}).items()}
-    keep = ("title", "hook", "score", "reason", "hashtags", "emphasis", "caption_style", "layout_mode")
+    keep = ("title", "hook", "score", "reason", "hashtags", "emphasis", "broll", "music_mood",
+            "caption_style", "layout_mode", "broll_on", "music_choice")
     meta = {k: clip[k] for k in keep if k in clip}
     if marks is not None:
         meta["marks"] = [{"key": m["key"], "emoji": m.get("emoji", "")} for m in marks]
         meta["marks_edited"] = True
     elif clip.get("marks_edited"):
         meta["marks"], meta["marks_edited"] = clip.get("marks", []), True
+    if broll is not None:
+        meta["broll_on"] = {"on": True, "off": False}.get(broll)
+    if music is not None:
+        meta["music_choice"] = music or None
     if title is not None and title.strip():
         meta["title"] = " ".join(title.split())[:100]
     meta["edited"] = True

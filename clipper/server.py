@@ -26,7 +26,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import DATA_DIR, LAYOUTS, ClipSettings
 from .styles import PRESETS
-from . import pipeline
+from . import media, pipeline
 from .pipeline import run
 
 JOBS_DIR = DATA_DIR / "jobs"
@@ -150,6 +150,10 @@ async def create_job(
     show_names: bool = Form(True),
     keywords: bool = Form(True),
     emojis: bool = Form(True),
+    broll: bool = Form(True),
+    music: bool = Form(True),
+    music_mood: str = Form(""),   # empty = Claude picks per clip
+    music_track: str = Form(""),  # empty = pick by mood
     names: str = Form(""),  # comma-separated, in speaker order
 ):
     if not url and not (file and file.filename):
@@ -164,6 +168,10 @@ async def create_job(
         raise HTTPException(400, "Number of speakers must be between 0 and 10")
     if layout not in LAYOUTS:
         raise HTTPException(400, f"layout must be one of {', '.join(LAYOUTS)}")
+    if music_mood and music_mood not in (*media.MOODS, "none"):
+        raise HTTPException(400, f"music_mood must be one of {', '.join(media.MOODS)} or none")
+    if music_track and media.Library.load().track(music_track) is None:
+        raise HTTPException(400, "No such music track in the library")
 
     job_id = uuid.uuid4().hex[:12]
     workdir = JOBS_DIR / job_id
@@ -189,6 +197,7 @@ async def create_job(
         num_speakers=num_speakers or None,
         caption_style=caption_style, caption_highlight=caption_highlight or None,
         speaker_colors=speaker_colors, keywords=keywords, emojis=emojis,
+        broll=broll, music=music, music_mood=music_mood or None, music_track=music_track or None,
         show_names=show_names, speaker_names=[n.strip()[:40] for n in names.split(",")][:10] if names.strip() else [],
     )
     job = {"id": job_id, "created": time.time(), "source": source, "label": label, "status": "queued",
@@ -233,6 +242,8 @@ class ClipEdit(BaseModel):
     layout: str | None = None         # "" = the project's layout
     corrections: dict[str, str] = Field(default_factory=dict)  # word key -> text ("" hides it)
     marks: list[MarkEdit] | None = Field(None, max_length=500)  # emphasised words; None = keep/auto
+    broll: str | None = Field(None, pattern="^(on|off|)$")  # "" = the project's setting
+    music: str | None = None    # library track, "none", or "" for the automatic choice
 
 
 def _job_dir_done(job_id: str) -> Path:
@@ -269,12 +280,57 @@ def edit_clip(job_id: str, clip_id: str, edit: ClipEdit):
         raise HTTPException(400, f"caption_style must be one of {', '.join(PRESETS)}")
     if edit.layout and edit.layout not in LAYOUTS:
         raise HTTPException(400, f"layout must be one of {', '.join(LAYOUTS)}")
+    if edit.music and edit.music != "none" and media.Library.load().track(edit.music) is None:
+        raise HTTPException(400, "No such music track in the library")
     if len(edit.corrections) > 2000 or any(
             not re.fullmatch(r"\d+\.\d\d", k) or len(v) > 60 for k, v in edit.corrections.items()):
         raise HTTPException(400, "Each correction needs a word key like 12.34 and at most 60 characters")
     _set_clip(job_id, clip_id, rendering=True, edit_error=None)
     _queue.put(("edit", job_id, clip_id, edit.model_dump()))
     return {"status": "rendering"}
+
+
+LIBRARY_KINDS = {"broll": media.VIDEO_EXT | media.IMAGE_EXT, "music": media.AUDIO_EXT}
+
+
+@app.get("/api/library")
+def get_library():
+    return {**media.Library.load().describe(), "moods": list(media.MOODS),
+            "pexels": bool(media.os.environ.get("PEXELS_API_KEY"))}
+
+
+@app.post("/api/library/{kind}")
+async def add_to_library(kind: str, file: UploadFile = File(...), tags: str = Form("")):
+    """Add a B-roll file (tags: comma-separated) or a music track (tags: its mood)."""
+    if kind not in LIBRARY_KINDS:
+        raise HTTPException(404)
+    name = re.sub(r"[^\w.\- ]", "", Path(file.filename or "").name).strip()
+    ext = Path(name).suffix.lower()
+    if not name or ext not in LIBRARY_KINDS[kind]:
+        raise HTTPException(400, f"Supported files: {', '.join(sorted(LIBRARY_KINDS[kind]))}")
+    tag_list = [t.strip()[:40] for t in tags.split(",") if t.strip()][:20]
+    if kind == "music" and tag_list and tag_list[0] not in media.MOODS:
+        raise HTTPException(400, f"Mood must be one of {', '.join(media.MOODS)}")
+    folder = media.LIBRARY_DIR / kind
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / name
+    with dest.open("wb") as fh:
+        shutil.copyfileobj(file.file, fh)
+    if tag_list:
+        media.add_tags(dest, tag_list)
+    return get_library()
+
+
+@app.delete("/api/library/{kind}/{path:path}")
+def remove_from_library(kind: str, path: str):
+    if kind not in LIBRARY_KINDS:
+        raise HTTPException(404)
+    base = (media.LIBRARY_DIR / kind).resolve()
+    target = (base / path).resolve()
+    if base not in target.parents or not target.is_file():
+        raise HTTPException(404)
+    target.unlink()
+    return get_library()
 
 
 @app.get("/api/styles")

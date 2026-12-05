@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .config import DATA_DIR, LAYOUTS, ClipSettings
+from .media import MOODS
 from .styles import PRESETS
 
 
@@ -48,6 +49,14 @@ def main(argv: list[str] | None = None) -> int:
                    help="Use one highlight colour for everyone instead of one per speaker")
     p.add_argument("--no-keywords", action="store_true", help="Don't emphasise keywords in the captions")
     p.add_argument("--no-emoji", action="store_true", help="Don't add emoji above the captions")
+    p.add_argument("--no-broll", action="store_true", help="Don't add B-roll cutaways")
+    p.add_argument("--no-music", action="store_true", help="Don't add a music bed")
+    p.add_argument("--music-mood", choices=[*MOODS, "none"], default=None,
+                   help="Mood of the music bed for every clip (default: Claude picks per clip)")
+    p.add_argument("--music-track", default=None,
+                   help="Use this track (path under the library's music folder) for every clip")
+    p.add_argument("--music-volume", type=float, default=d.music_volume,
+                   help="Level of the music bed before ducking, 0-1 (default %(default)s)")
     p.add_argument("--keyword-color", dest="caption_keyword", default=None,
                    help="Colour of emphasised keywords (default: the style's)")
     a = p.parse_args(argv)
@@ -60,6 +69,8 @@ def main(argv: list[str] | None = None) -> int:
         caption_style=a.caption_style, caption_font=a.caption_font,
         caption_highlight=a.caption_highlight,
         speaker_colors=not a.no_speaker_colors,
+        broll=not a.no_broll, music=not a.no_music, music_mood=a.music_mood,
+        music_track=a.music_track, music_volume=a.music_volume,
         keywords=not a.no_keywords, emojis=not a.no_emoji, caption_keyword=a.caption_keyword,
         show_names=not a.no_names, speaker_names=[n.strip() for n in a.names.split(",")] if a.names else [],
     )

@@ -7,12 +7,13 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import pytest
 
 from clipper import captions, diarize, highlights, pipeline, reframe, render
 from clipper.config import ClipSettings
-from clipper.highlights import ClipChoice, ClipChoices, Emphasis, Highlight, Selection, SpeakerName
+from clipper.highlights import BrollCue, ClipChoice, ClipChoices, Emphasis, Highlight, Selection, SpeakerName
 from clipper.transcribe import Segment, Word
 
 SENTENCE = "Most people think success is about talent. It is not. It is about showing up every day."
@@ -23,6 +24,16 @@ def make_segments(duration: float = 7.0) -> list[Segment]:
     step = duration / len(tokens)
     words = [Word(round(i * step, 2), round(i * step + step * 0.9, 2), t) for i, t in enumerate(tokens)]
     return [Segment(words[0].start, words[-1].end, SENTENCE, words)]
+
+
+@pytest.fixture(autouse=True)
+def empty_library(tmp_path_factory, monkeypatch):
+    """Each test sees its own empty media library (never data/library)."""
+    from clipper import media
+    root = tmp_path_factory.mktemp("library")
+    monkeypatch.setattr(media, "LIBRARY_DIR", root)
+    monkeypatch.delenv("PEXELS_API_KEY", raising=False)
+    return root
 
 
 @pytest.fixture(scope="session")
@@ -76,7 +87,10 @@ def test_find_highlights_uses_structured_output():
     parsed = ClipChoices(clips=[ClipChoice(start=0.0, end=4.0, title="Talent is a myth", hook="Most people think",
                                            score=88, reason="Contrarian hook", hashtags=["#success", "mindset"],
                                            emphasis=[Emphasis(text=" talent ", emoji="🎯"),
-                                                     Emphasis(text="", emoji="")])],
+                                                     Emphasis(text="", emoji="")],
+                                           broll=[BrollCue(start=1.0, end=3.0, query=" city  traffic "),
+                                                  BrollCue(start=2.0, end=2.0, query="bad")],
+                                           music_mood=" Upbeat ")],
                          speakers=[SpeakerName(label="S1", name="  Dana   Reyes "), SpeakerName(label="S2", name=""),
                                    SpeakerName(label="speaker", name="Bogus")])
     calls = {}
@@ -91,6 +105,8 @@ def test_find_highlights_uses_structured_output():
     assert sel.speaker_names == {0: "Dana Reyes"}   # empty and malformed entries are dropped
     assert out[0].title == "Talent is a myth" and out[0].hashtags == ["success", "mindset"]
     assert out[0].emphasis == [{"text": "talent", "emoji": "🎯"}]
+    assert out[0].broll == [{"start": 1.0, "end": 3.0, "query": "city traffic"}]
+    assert out[0].music_mood == "upbeat"
     assert calls["model"] == "claude-opus-5-5"
     assert calls["output_format"] is ClipChoices
     assert "[0.0-" in calls["messages"][0]["content"]
@@ -651,6 +667,8 @@ def test_server_clip_editing(finished_job, tmp_path_factory, monkeypatch):
             {"start": 0, "end": 4, "corrections": {"1.00": "x" * 61}},
             {"start": 0, "end": 4, "marks": [{"key": "one", "emoji": ""}]},
             {"start": 0, "end": 4, "marks": [{"key": "1.00", "emoji": "x" * 17}]},
+            {"start": 0, "end": 4, "music": "nope.wav"},
+            {"start": 0, "end": 4, "broll": "maybe"},
         ]
         for body in bad:
             assert c.post("/api/jobs/abc123/clips/clip_01", json=body).status_code in (400, 422), body
@@ -772,3 +790,182 @@ def test_rerender_keeps_hand_edited_marks(finished_job):
     assert again["marks"] == new["marks"]
     none = pipeline.rerender(wd, "clip_01", 0.0, 4.5, marks=[])
     assert none["marks"] == []
+
+
+# --- B-roll and music beds ------------------------------------------------------
+
+from clipper import media
+
+
+def solid_video(path: Path, colour: str, seconds: float = 2.0, size: str = "640x360") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+                    f"color=c={colour}:s={size}:r=30:d={seconds}", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", str(path)], check=True)
+    return path
+
+
+def tone(path: Path, freq: int, seconds: float = 10.0) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+                    f"sine=frequency={freq}:duration={seconds}:sample_rate=48000", str(path)], check=True)
+    return path
+
+
+def test_library_scan_matching_and_music(empty_library):
+    root = empty_library
+    solid_video(root / "broll" / "city-night-traffic.mp4", "blue")
+    solid_video(root / "broll" / "money2.mp4", "green")
+    cv2.imwrite(str(root / "broll" / "stack.jpg"), np.full((300, 300, 3), 200, np.uint8))
+    media.add_tags(root / "broll" / "money2.mp4", ["counting money", "cash"])
+    media.add_tags(root / "broll" / "stack.jpg", ["money"])
+    tone(root / "music" / "upbeat" / "a.wav", 500, 1)
+    tone(root / "music" / "calm-chill-loop.wav", 500, 1)
+    tone(root / "music" / "c.wav", 500, 1)
+    media.add_tags(root / "music" / "c.wav", "dramatic")
+    lib = media.Library.load()
+    assert {i.path.name: i.kind for i in lib.broll} == {
+        "city-night-traffic.mp4": "video", "money2.mp4": "video", "stack.jpg": "image"}
+    assert {i.path.name: i.mood for i in lib.music} == {"a.wav": "upbeat", "calm-chill-loop.wav": "chill",
+                                                        "c.wav": "dramatic"}
+    assert lib.find_broll("busy city streets").path.name == "city-night-traffic.mp4"
+    first = lib.find_broll("money")
+    assert first.path.name == "money2.mp4"            # video beats image on a tie
+    assert lib.find_broll("money").path.name == "stack.jpg"  # then unused footage first
+    assert lib.find_broll("the of a") is None and lib.find_broll("volcano") is None
+    assert lib.pick_music("chill", "x").path.name == "calm-chill-loop.wav"
+    assert lib.pick_music("funny", "seed") == lib.pick_music("funny", "seed")  # stable, any track
+    assert lib.track("upbeat/a.wav").mood == "upbeat" and lib.track("nope.wav") is None
+    assert media.Library.load(root / "missing").describe() == {"broll": [], "music": []}
+
+
+def test_pexels_fills_gaps(empty_library, monkeypatch, tmp_path):
+    clip = solid_video(empty_library / "broll" / "pexels" / "pexels-1.mp4", "red")
+    calls = []
+    monkeypatch.setenv("PEXELS_API_KEY", "dummy")
+    monkeypatch.setattr(media, "pexels_download", lambda q, folder, exclude: calls.append(q) or clip)
+    lib = media.Library(empty_library)  # not scanned: as if the folder were empty
+    item = lib.find_broll("ocean waves")
+    assert item.path == clip and calls == ["ocean waves"] and item in lib.broll
+    monkeypatch.setattr(media, "pexels_download", lambda *a: (_ for _ in ()).throw(OSError("offline")))
+    assert lib.find_broll("volcano") is None  # a failed search is skipped
+
+
+def test_plan_shots_pacing(empty_library):
+    for name in ("dog", "cat", "car", "boat"):
+        solid_video(empty_library / "broll" / f"{name}.mp4", "red", 1)
+    lib = media.Library.load()
+    cues = [{"start": 10.2, "end": 13.0, "query": "dog"},     # inside the hook: pushed to 1.5 s in
+            {"start": 12.5, "end": 15.0, "query": "cat"},     # too close to the first
+            {"start": 15.0, "end": 25.0, "query": "car"},     # trimmed to MAX_SHOT
+            {"start": 21.0, "end": 21.5, "query": "boat"},    # too short
+            {"start": 27.0, "end": 29.5, "query": "volcano"}]  # nothing in the library
+    shots = media.plan_shots(cues, 10.0, 30.0, lib)
+    assert [(s.query, s.start, s.end) for s in shots] == [("dog", 1.5, 3.0), ("car", 5.0, 9.0)]
+    assert sum(s.end - s.start for s in shots) <= media.MAX_COVER * 20
+
+
+@pytest.mark.parametrize("kind", ["video", "image"])
+def test_render_cuts_to_broll(video, tmp_path, kind):
+    if kind == "video":
+        path = solid_video(tmp_path / "b" / "red.mp4", "red", 0.7)  # shorter than the shot: loops
+    else:
+        path = tmp_path / "red.png"
+        cv2.imwrite(str(path), np.dstack([np.zeros((200, 300)), np.zeros((200, 300)),
+                                          np.full((200, 300), 255)]).astype(np.uint8))
+    shot = media.Shot(1.5, 3.2, "red", path, kind)
+    s = ClipSettings(width=360, height=640, reframe=False, captions=False, music=False)
+    out = render.render_clip(video, 0.0, 4.0, [], tmp_path, f"b_{kind}", s, shots=[shot])
+
+    def frame_at(t):
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(t), "-i", str(tmp_path / out["video"]),
+                              "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                             capture_output=True, check=True).stdout
+        return np.frombuffer(raw, np.uint8).reshape(640, 360, 3).astype(int)
+
+    for t in (2.0, 2.9):  # 2.9 s is past the 0.7 s video's end, so it looped
+        r, g, b = frame_at(t).reshape(-1, 3).mean(0)
+        assert r > 200 and g < 40 and b < 40, (t, r, g, b)
+    r, g, b = frame_at(0.8).reshape(-1, 3).mean(0)
+    assert not (r > 200 and g < 40 and b < 40)
+
+
+def _band(samples: np.ndarray, rate: int, freq: float) -> float:
+    spec = np.abs(np.fft.rfft(samples * np.hanning(len(samples))))
+    f = np.fft.rfftfreq(len(samples), 1 / rate)
+    return float(spec[(f > freq - 15) & (f < freq + 15)].max())
+
+
+def test_music_bed_ducks_under_voice(tmp_path):
+    src = tmp_path / "talk.mp4"  # silence for 4 s, then a 300 Hz "voice"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=640x360:r=30:d=8",
+                    "-f", "lavfi", "-i", "aevalsrc='if(gte(t,4),0.5*sin(2*PI*300*t),0)':s=48000:d=8",
+                    "-c:v", "libx264", "-c:a", "aac", "-shortest", str(src)], check=True)
+    bed = tone(tmp_path / "bed.wav", 1000, 3)  # shorter than the clip: loops
+    s = ClipSettings(width=360, height=640, reframe=False, captions=False, music_volume=0.3)
+    out = render.render_clip(src, 0.0, 8.0, [], tmp_path, "m", s, music=bed)
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(tmp_path / out["video"]), "-ac", "1",
+                          "-ar", "48000", "-f", "f32le", "-"], capture_output=True, check=True).stdout
+    audio = np.frombuffer(raw, np.float32)
+    quiet, talking = audio[48000 * 1:48000 * 3], audio[int(48000 * 5):int(48000 * 7)]
+    assert _band(quiet, 48000, 1000) > 3 * _band(talking, 48000, 1000)  # ducked under the voice
+    assert _band(talking, 48000, 300) > 10 * _band(quiet, 48000, 300)   # the voice is still there
+    assert _band(audio[48000 * 3:48000 * 4], 48000, 1000) > 0.3 * _band(quiet, 48000, 1000)  # looped
+    assert len(audio) / 48000 == pytest.approx(8.0, abs=0.15)
+
+
+def test_pipeline_adds_and_edits_broll_and_music(finished_job, empty_library):
+    wd = finished_job
+    clip = pipeline.find_clip(pipeline.load_manifest(wd), "clip_01")
+    assert clip["broll_shots"] == [] and clip["music"] is None  # the library was empty
+    solid_video(empty_library / "broll" / "success.mp4", "red", 2)
+    tone(empty_library / "music" / "upbeat" / "song.wav", 600, 4)
+    new = pipeline.rerender(wd, "clip_01", 0.0, 7.5)
+    # No Claude cues, so the keyword "success" found footage in the library.
+    assert new["broll_shots"] == [{"start": 1.5, "end": 3.64, "query": "success", "file": "success.mp4"}]
+    assert new["music"] == "upbeat/song.wav"
+    off = pipeline.rerender(wd, "clip_01", 0.0, 7.5, broll="off", music="none")
+    assert off["broll_shots"] == [] and off["music"] is None and off["broll_on"] is False
+    kept = pipeline.rerender(wd, "clip_01", 0.0, 7.5)  # overrides stick
+    assert kept["broll_shots"] == [] and kept["music"] is None
+    back = pipeline.rerender(wd, "clip_01", 0.0, 7.5, broll="", music="")
+    assert back["broll_shots"] and back["music"] == "upbeat/song.wav" and back.get("broll_on") is None
+    # Claude's cues win over keywords; Claude's "none" mood means no music.
+    m = pipeline.load_manifest(wd)
+    for c in m["clips"]:
+        if c["id"] == "clip_01":
+            c["broll"] = [{"start": 4.0, "end": 6.0, "query": "success story"}]
+            c["music_mood"] = "none"
+    pipeline._save_manifest(wd, m)
+    claude = pipeline.rerender(wd, "clip_01", 0.0, 7.5)
+    assert [(b["start"], b["end"]) for b in claude["broll_shots"]] == [(4.0, 6.0)] and claude["music"] is None
+
+
+def test_server_media_library(empty_library, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import clipper.server as server
+    monkeypatch.setattr(server, "JOBS_DIR", tmp_path / "jobs")
+    monkeypatch.setattr(server._queue, "put", lambda task: None)
+    clip = solid_video(tmp_path / "beach.mp4", "yellow", 1)
+    song = tone(tmp_path / "song.wav", 400, 1)
+    with TestClient(server.app) as c:
+        assert c.get("/api/library").json()["broll"] == []
+        r = c.post("/api/library/broll", files={"file": ("Beach Day!.mp4", clip.read_bytes())},
+                   data={"tags": "beach, ocean waves"})
+        assert r.status_code == 200
+        assert r.json()["broll"] == [{"file": "Beach Day.mp4", "kind": "video",
+                                      "tags": ["beach", "day", "ocean", "wave"]}]
+        r = c.post("/api/library/music", files={"file": ("song.wav", song.read_bytes())}, data={"tags": "chill"})
+        assert r.json()["music"] == [{"file": "song.wav", "mood": "chill"}]
+        assert c.post("/api/library/music", files={"file": ("x.wav", b"x")}, data={"tags": "sleepy"}).status_code == 400
+        assert c.post("/api/library/broll", files={"file": ("x.exe", b"x")}).status_code == 400
+        assert c.post("/api/library/fonts", files={"file": ("x.ttf", b"x")}).status_code == 404
+        assert c.delete("/api/library/broll/%2E%2E/music/song.wav").status_code == 404
+        assert (empty_library / "music" / "song.wav").exists()
+        assert c.delete("/api/library/broll/Beach Day.mp4").json()["broll"] == []
+        base = {"url": "https://example.com/v"}
+        assert c.post("/api/jobs", data={**base, "music_mood": "sleepy"}).status_code == 400
+        assert c.post("/api/jobs", data={**base, "music_track": "nope.wav"}).status_code == 400
+        job = c.post("/api/jobs", data={**base, "music_mood": "chill", "music_track": "song.wav",
+                                        "broll": "false"}).json()
+        assert job["settings"]["music_track"] == "song.wav" and job["settings"]["broll"] is False

@@ -8,7 +8,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import emphasis
+from . import emphasis, media
 from .captions import emoji_anchor, write_ass
 from .config import ClipSettings
 from .ingest import probe
@@ -31,12 +31,14 @@ def render_clip(source: Path, start: float, end: float, words: list[Word],
                 out_dir: Path, name: str, settings: ClipSettings,
                 detector: FaceDetector | None = None, turns: list | None = None,
                 names: dict[int, str] | None = None,
-                marks: list | None = None) -> dict:
+                marks: list | None = None, shots: list | None = None,
+                music: Path | None = None) -> dict:
     """Render one clip.
 
     `turns` are diarized speaker turns relative to `start`; `names` maps speaker
     numbers to names for on-screen name tags; `marks` (emphasis.Mark) are the
-    emphasised keywords, some with an emoji.
+    emphasised keywords, some with an emoji; `shots` (media.Shot) are B-roll
+    cutaways; `music` is a track to mix under the voice.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     segment = cut(source, start, end, out_dir / f"{name}.segment.mp4")
@@ -49,6 +51,12 @@ def render_clip(source: Path, start: float, end: float, words: list[Word],
         plan = plan_layout(segment, fps, src_w, src_h, crop_w, settings.width, settings.height,
                            detector or FaceDetector(), settings.layout, turns)
 
+    broll = media.BrollCompositor(shots, settings.width, settings.height) if shots else None
+    split_at = plan.split_at(fps) if plan is not None else None
+    if split_at is not None and broll is not None:  # captions leave the seam during a cutaway
+        plain_split = split_at
+        split_at = lambda t: plain_split(t) and not broll.active(t)  # noqa: E731
+
     ass_name = f"{name}.ass"
     if settings.captions:
         halves = {}
@@ -56,9 +64,8 @@ def render_clip(source: Path, start: float, end: float, words: list[Word],
             halves = {spk: "top" if side == LEFT else "bottom"
                       for spk, side in plan.speaker_sides.items()}
         keywords = {m.key for m in marks or []} if settings.keywords else None
-        write_ass(out_dir / ass_name, words, start, end, settings,
-                  plan.split_at(fps) if plan is not None else None, names, halves, keywords)
-    cues = _emoji_cues(marks or [], start, end, settings, plan, fps)
+        write_ass(out_dir / ass_name, words, start, end, settings, split_at, names, halves, keywords)
+    cues = _emoji_cues(marks or [], start, end, settings, split_at)
 
     out_name = f"{name}.mp4"
     cmd = [
@@ -66,10 +73,17 @@ def render_clip(source: Path, start: float, end: float, words: list[Word],
         "-f", "rawvideo", "-pix_fmt", "bgr24",
         "-s", f"{settings.width}x{settings.height}", "-r", f"{fps:.5f}", "-i", "-",
         "-i", segment.name,
-        "-map", "0:v", "-map", "1:a?",
     ]
-    if settings.captions:
-        cmd += ["-vf", f"ass={ass_name}"]
+    graph = [f"[0:v]ass={ass_name}[vout]"] if settings.captions else []
+    vmap = "[vout]" if settings.captions else "0:v"
+    amap = "1:a?"
+    if music is not None:
+        cmd += ["-stream_loop", "-1", "-i", str(Path(music).resolve())]
+        graph.append(media.music_filter(end - start, settings.music_volume, _has_audio(segment)))
+        amap = "[aout]"
+    if graph:
+        cmd += ["-filter_complex", ";".join(graph)]
+    cmd += ["-map", vmap, "-map", amap]
     cmd += [
         "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", out_name,
@@ -94,12 +108,16 @@ def render_clip(source: Path, start: float, end: float, words: list[Word],
             else:
                 out = _window(frame, src_w / 2, y0 + crop_h / 2, crop_w, crop_h,
                               settings.width, settings.height)
+            if broll is not None:
+                out = broll.apply(out, k / fps)
             if cues:
                 emphasis.draw_emoji(out, cues, k / fps)
             proc.stdin.write(out.tobytes())
             k += 1
     finally:
         cap.release()
+        if broll is not None:
+            broll.close()
         proc.stdin.close()
         code = proc.wait()
     if code != 0:
@@ -118,12 +136,17 @@ def render_clip(source: Path, start: float, end: float, words: list[Word],
             "cuts": plan.speaker_cuts if plan is not None else 0}
 
 
+def _has_audio(path: Path) -> bool:
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                          "stream=index", "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+    return bool(out.stdout.strip())
+
+
 def _emoji_cues(marks: list, start: float, end: float, settings: ClipSettings,
-                plan: LayoutPlan | None, fps: float) -> list[emphasis.EmojiCue]:
+                split_at) -> list[emphasis.EmojiCue]:
     """When and where each emoji shows, in clip time."""
     if not (settings.captions and settings.emojis and marks and emphasis.available()):
         return []
-    split_at = plan.split_at(fps) if plan is not None else None
     timed = sorted((float(m.key) - start, m.emoji) for m in marks if m.emoji)
     cues = []
     for i, (t, e) in enumerate(timed):

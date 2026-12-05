@@ -94,6 +94,15 @@
   .actions { display: flex; gap: 8px; margin-top: auto; padding-top: 8px; }
   .actions a, .actions button { flex: 1; text-align: center; padding: 8px; font-size: 13px; text-decoration: none;
     background: #23262f; color: var(--text); border-radius: 8px; font-weight: 600; }
+  .lib { margin-top: 18px; }
+  .lib h3 { font-size: 13px; margin: 14px 0 6px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+  .lib ul { list-style: none; margin: 0; padding: 0; max-height: 150px; overflow: auto; font-size: 13px; }
+  .lib li { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--line); }
+  .lib li span { color: var(--muted); font-size: 12px; }
+  .lib li button { background: none; color: var(--muted); padding: 0 4px; font-size: 14px; }
+  .lib .add { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px; margin-top: 8px; }
+  .lib .add input, .lib .add select { font-size: 12px; padding: 6px; }
+  .media-note { color: var(--muted); font-size: 12px; }
 </style>
 </head>
 <body>
@@ -129,6 +138,12 @@
       <label class="check"><input type="checkbox" name="show_names" checked> Show speaker names</label>
       <label class="check"><input type="checkbox" name="keywords" checked> Emphasise keywords</label>
       <label class="check"><input type="checkbox" name="emojis" checked> Add emoji</label>
+      <label class="check"><input type="checkbox" name="broll" checked> Add B-roll from the media library</label>
+      <label class="check"><input type="checkbox" name="music" checked> Add a music bed</label>
+      <div class="row2" style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <div><label for="mood">Music mood</label><select id="mood" name="music_mood"><option value="">Claude picks</option></select></div>
+        <div><label for="track">Track</label><select id="track" name="music_track"><option value="">By mood</option></select></div>
+      </div>
       <label for="names">Speaker names (optional, in order of appearance)</label>
       <input id="names" name="names" type="text" placeholder="e.g. Dana Reyes, Sam — blank lets Claude find them">
       <label for="style">Caption style</label>
@@ -139,6 +154,17 @@
       <button class="primary" id="submit" type="submit">Get clips</button>
       <div class="error" id="err"></div>
     </form>
+    <div class="panel lib" id="lib">
+      <h2 style="margin:0">Media library</h2>
+      <p class="media-note" id="lib-note"></p>
+      <h3>B-roll</h3><ul id="lib-broll"></ul>
+      <form class="add" id="add-broll"><input type="file" name="file" accept="video/*,image/*" aria-label="B-roll file">
+        <input name="tags" placeholder="tags, e.g. city, traffic"><button class="small">Add</button></form>
+      <h3>Music</h3><ul id="lib-music"></ul>
+      <form class="add" id="add-music"><input type="file" name="file" accept="audio/*" aria-label="Music file">
+        <select name="tags" id="add-mood" aria-label="Mood"></select><button class="small">Add</button></form>
+      <div class="error" id="lib-err"></div>
+    </div>
     <div class="jobs" id="jobs"></div>
   </section>
   <section id="view"><div class="empty">Add a video to get started. Clips appear here.</div></section>
@@ -177,7 +203,11 @@
           <option value="speaker">Always cut to the active speaker</option>
           <option value="split">Always split screen</option>
           <option value="single">Follow the main face only</option></select></div>
+        <div><label for="ed-broll">B-roll</label><select id="ed-broll">
+          <option value="">Same as project</option><option value="on">On</option><option value="off">Off</option></select></div>
+        <div><label for="ed-music">Music</label><select id="ed-music"></select></div>
       </div>
+      <p class="media-note" id="ed-media"></p>
     </section>
     <section>
       <h2>Transcript</h2>
@@ -204,7 +234,7 @@ $("#form").addEventListener("submit", async (e) => {
   e.preventDefault();
   $("#err").textContent = "";
   const fd = new FormData(e.target);
-  for (const k of ["captions", "reframe", "speaker_colors", "show_names", "keywords", "emojis"]) fd.set(k, e.target[k].checked ? "true" : "false");
+  for (const k of ["captions", "reframe", "speaker_colors", "show_names", "keywords", "emojis", "broll", "music"]) fd.set(k, e.target[k].checked ? "true" : "false");
   if (!hlTouched) fd.delete("caption_highlight");  // let the style choose
   if (!fd.get("file")?.name) fd.delete("file");
   $("#submit").disabled = true;
@@ -263,6 +293,7 @@ function render(job) {
           ${c.edit_error ? `<div class="edit-error">${esc(c.edit_error)}</div>` : ""}
           <div class="reason">${esc(c.reason)}</div>
           <div class="tags">${c.hashtags.map((h) => "#" + esc(h)).join(" ")}</div>
+          ${c.broll_shots?.length || c.music ? `<div class="media-note">${c.broll_shots?.length ? `B-roll ×${c.broll_shots.length}` : ""}${c.broll_shots?.length && c.music ? " · " : ""}${c.music ? "♪ " + esc(c.music) : ""}</div>` : ""}
           <div class="actions">
             <a href="${fileUrl(job, c.video)}" download="${esc(c.title).replace(/[^\w -]/g, "")}.mp4">Download</a>
             <button data-i="${i}" class="copy">Copy caption</button>
@@ -301,6 +332,13 @@ async function openEditor(job, clip) {
     styles.map((s) => `<option value="${s.id}">${esc(s.label)}</option>`).join("");
   $("#ed-style").value = data.clip.caption_style || "";
   $("#ed-layout").value = data.clip.layout_mode || "";
+  $("#ed-broll").value = data.clip.broll_on == null ? "" : data.clip.broll_on ? "on" : "off";
+  $("#ed-music").innerHTML = `<option value="">Automatic</option><option value="none">No music</option>` +
+    library.music.map((m) => `<option value="${esc(m.file)}">${esc(m.file)}${m.mood ? " (" + m.mood + ")" : ""}</option>`).join("");
+  $("#ed-music").value = data.clip.music_choice || "";
+  const shots = data.clip.broll_shots || [];
+  $("#ed-media").textContent = (shots.length ? "B-roll now: " + shots.map((b) => `${b.query} at ${b.start.toFixed(1)} s`).join(", ") : "No B-roll in this version.") +
+    (data.clip.music ? ` Music: ${data.clip.music}.` : "");
   $("#ed-err").textContent = "";
   drawWords(); setRange(ed.start, ed.end);
   $("#editor").classList.add("open");
@@ -430,6 +468,8 @@ $("#ed-save").onclick = async () => {
   $("#ed-err").textContent = "";
   const body = { start: ed.start, end: ed.end, title: $("#ed-name").value, corrections: ed.fixes,
                  caption_style: $("#ed-style").value, layout: $("#ed-layout").value };
+  body.broll = $("#ed-broll").value;
+  body.music = $("#ed-music").value;
   if (ed.marksTouched) body.marks = Object.entries(ed.marks).map(([key, emoji]) => ({ key, emoji }));
   $("#ed-save").disabled = true;
   try {
@@ -441,6 +481,40 @@ $("#ed-save").onclick = async () => {
   } catch (err) { $("#ed-err").textContent = err.message; }
   finally { $("#ed-save").disabled = false; }
 };
+
+// ---- Media library --------------------------------------------------------
+let library = { broll: [], music: [], moods: [], pexels: false };
+function drawLibrary(lib) {
+  library = lib;
+  const item = (kind, f, extra) => `<li>${esc(f)} <span>${esc(extra)}</span>
+    <button data-kind="${kind}" data-file="${esc(f)}" title="Remove" aria-label="Remove ${esc(f)}">✕</button></li>`;
+  $("#lib-broll").innerHTML = lib.broll.map((b) => item("broll", b.file, b.tags.join(", "))).join("") || "<li><span>Empty</span></li>";
+  $("#lib-music").innerHTML = lib.music.map((m) => item("music", m.file, m.mood || "no mood")).join("") || "<li><span>Empty</span></li>";
+  $("#lib-note").textContent = (lib.pexels ? "Pexels stock video fills gaps in the B-roll. " : "") +
+    "Tags say what footage shows; Claude's suggestions are matched against them. Only add media you have the rights to.";
+  const moods = lib.moods.map((m) => `<option value="${m}">${m}</option>`).join("");
+  $("#add-mood").innerHTML = moods;
+  const mood = $("#mood").value, track = $("#track").value;
+  $("#mood").innerHTML = `<option value="">Claude picks</option>${moods}<option value="none">No music</option>`;
+  $("#track").innerHTML = `<option value="">By mood</option>` + lib.music.map((m) => `<option value="${esc(m.file)}">${esc(m.file)}</option>`).join("");
+  $("#mood").value = mood; $("#track").value = lib.music.some((m) => m.file === track) ? track : "";
+  document.querySelectorAll(".lib li button").forEach((b) => b.onclick = async () => {
+    const r = await fetch(`/api/library/${b.dataset.kind}/${encodeURIComponent(b.dataset.file).replace(/%2F/g, "/")}`, { method: "DELETE" });
+    if (r.ok) drawLibrary(await r.json());
+  });
+}
+for (const kind of ["broll", "music"]) {
+  $(`#add-${kind}`).onsubmit = async (e) => {
+    e.preventDefault(); $("#lib-err").textContent = "";
+    const fd = new FormData(e.target);
+    if (!fd.get("file")?.name) { $("#lib-err").textContent = "Choose a file first"; return; }
+    const r = await fetch(`/api/library/${kind}`, { method: "POST", body: fd });
+    const data = await r.json();
+    if (!r.ok) { $("#lib-err").textContent = data.detail || "Upload failed"; return; }
+    e.target.reset(); drawLibrary(data);
+  };
+}
+fetch("/api/library").then((r) => r.json()).then(drawLibrary);
 
 // Caption style picker with a rough live preview of each preset.
 let styles = [], hlTouched = false;
