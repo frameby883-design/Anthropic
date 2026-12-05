@@ -12,7 +12,7 @@ import pytest
 
 from clipper import captions, diarize, highlights, pipeline, reframe, render
 from clipper.config import ClipSettings
-from clipper.highlights import ClipChoice, ClipChoices, Highlight
+from clipper.highlights import ClipChoice, ClipChoices, Highlight, Selection, SpeakerName
 from clipper.transcribe import Segment, Word
 
 SENTENCE = "Most people think success is about talent. It is not. It is about showing up every day."
@@ -74,7 +74,9 @@ def test_refine_snaps_to_words_and_drops_overlaps():
 
 def test_find_highlights_uses_structured_output():
     parsed = ClipChoices(clips=[ClipChoice(start=0.0, end=4.0, title="Talent is a myth", hook="Most people think",
-                                           score=88, reason="Contrarian hook", hashtags=["#success", "mindset"])])
+                                           score=88, reason="Contrarian hook", hashtags=["#success", "mindset"])],
+                         speakers=[SpeakerName(label="S1", name="  Dana   Reyes "), SpeakerName(label="S2", name=""),
+                                   SpeakerName(label="speaker", name="Bogus")])
     calls = {}
 
     def parse(**kwargs):
@@ -82,7 +84,9 @@ def test_find_highlights_uses_structured_output():
         return SimpleNamespace(stop_reason="end_turn", parsed_output=parsed)
 
     client = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(parse=parse)))
-    out = highlights.find_highlights(make_segments(), 7.5, ClipSettings(min_duration=2), client)
+    sel = highlights.find_highlights(make_segments(), 7.5, ClipSettings(min_duration=2), client)
+    out = sel.clips
+    assert sel.speaker_names == {0: "Dana Reyes"}   # empty and malformed entries are dropped
     assert out[0].title == "Talent is a myth" and out[0].hashtags == ["success", "mindset"]
     assert calls["model"] == "claude-opus-5-5"
     assert calls["output_format"] is ClipChoices
@@ -144,19 +148,21 @@ def test_full_pipeline_with_fakes(video, tmp_path, monkeypatch):
     segs = make_segments()
     monkeypatch.setattr(pipeline, "transcribe", lambda *a, **k: segs)
     monkeypatch.setattr(pipeline, "diarize", lambda *a, **k: [diarize.Turn(0.0, 3.6, 0), diarize.Turn(3.7, 7.5, 1)])
-    monkeypatch.setattr(pipeline, "find_highlights", lambda segments, dur, settings: [
+    monkeypatch.setattr(pipeline, "find_highlights", lambda segments, dur, settings: Selection([
         Highlight(0.0, 3.5, "First", "Most people", 81, "Hook", ["a"]),
         Highlight(3.8, 7.0, "Second", "It is not", 64, "Payoff", ["b"]),
-    ])
+    ], {0: "Dana"}))
     monkeypatch.setattr(pipeline, "FaceDetector", lambda: MovingFace(1280))
     stages = []
-    s = ClipSettings(width=360, height=640, caption_size=30)
+    s = ClipSettings(width=360, height=640, caption_size=30, speaker_names=["", "Sam Lee"])
     manifest = pipeline.run(str(video), tmp_path, s, lambda m, f: stages.append((m, f)))
     assert [c["title"] for c in manifest["clips"]] == ["First", "Second"]
     for c in manifest["clips"]:
         assert (tmp_path / c["video"]).exists()
     assert json.loads((tmp_path / "clips.json").read_text())["clips"][0]["score"] == 81
     assert stages[-1] == ("Done", 1.0)
+    assert manifest["speaker_names"] == {"S1": "Dana", "S2": "Sam Lee"}
+    assert "Dana" in (tmp_path / "clips" / "clip_01.ass").read_text()
     assert manifest["num_speakers"] == 2 and manifest["clips"][0]["speakers"] >= 1
     fracs = [f for _, f in stages]
     assert fracs == sorted(fracs)
@@ -445,3 +451,42 @@ def test_speaker_colours_can_be_turned_off_and_follow_the_chosen_highlight():
     assert captions.speaker_palette(s)[:2] == ["#3DD5FF", "#FF5FA2"]
     unlabelled = make_segments()[0].words      # no diarization: the single highlight colour
     assert set(highlight_colours(captions.build_ass(unlabelled, 0, 7.5, s))) == {captions._ass_color("#3DD5FF")}
+
+
+# --- Speaker name tags -------------------------------------------------------
+
+def name_events(ass_text):
+    return [l for l in ass_text.splitlines() if l.startswith("Dialogue: 1,")]
+
+
+def test_name_tag_when_each_named_speaker_starts():
+    words = two_speaker_words()                # speaker 0, then speaker 1 from the sixth word
+    change = captions._ts(words[5].start)
+    tags = name_events(captions.build_ass(words, 0, 7.5, ClipSettings(), names={0: "Dana", 1: "Sam"}))
+    assert len(tags) == 2
+    assert tags[0].startswith(f"Dialogue: 1,0:00:00.00,{change},Name") and tags[0].endswith("Dana")
+    assert tags[1].split(",")[1] == change and tags[1].split(",")[2] == captions._ts(words[5].start + 2.5)
+    assert tags[1].endswith("Sam")
+    assert captions._ass_color("#3DD5FF") in tags[1]      # Sam's box takes Sam's colour
+
+
+def test_name_tags_only_for_known_names_and_can_be_hidden():
+    words = two_speaker_words()
+    only_sam = name_events(captions.build_ass(words, 0, 7.5, ClipSettings(), names={1: "Sam"}))
+    assert len(only_sam) == 1 and only_sam[0].endswith("Sam")
+    hidden = captions.build_ass(words, 0, 7.5, ClipSettings(show_names=False), names={0: "Dana"})
+    assert not name_events(hidden)
+    assert not name_events(captions.build_ass(make_segments()[0].words, 0, 7.5, ClipSettings(),
+                                              names={0: "Dana"}))  # no diarization, no tags
+
+
+def test_name_tags_sit_in_the_speakers_half_of_a_split_screen():
+    words = two_speaker_words()
+    text = captions.build_ass(words, 0, 7.5, ClipSettings(), split_at=lambda t: True,
+                              names={0: "Dana", 1: "Sam"}, speaker_half={0: "top", 1: "bottom"})
+    dana, sam = name_events(text)
+    assert "\\an8\\pos(540,115)" in dana and "\\an2\\pos(540,1728)" in sam
+
+
+def test_resolve_names_prefers_typed_names():
+    assert pipeline.resolve_names({0: "Dana", 1: "Sam"}, ["", " Samuel   L "]) == {0: "Dana", 1: "Samuel L"}

@@ -57,6 +57,13 @@ class ClipSettings:
     # 1 uses caption_highlight, the others take SPEAKER_COLORS in turn.
     speaker_colors: bool = True
 
+    # Name tags shown when a speaker starts talking. Names come from
+    # speaker_names (in speaker order; "" = let Claude find it) or, where the
+    # video makes them clear, from Claude.
+    show_names: bool = True
+    speaker_names: list[str] = field(default_factory=list)
+    name_seconds: float = 2.5
+
     def to_dict(self) -> dict:
         return asdict(self)
 

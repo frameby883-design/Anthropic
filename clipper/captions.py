@@ -52,11 +52,16 @@ def speaker_palette(settings: ClipSettings) -> list[str]:
 
 def build_ass(words: list[Word], clip_start: float, clip_end: float,
               settings: ClipSettings,
-              split_at: Callable[[float], bool] | None = None) -> str:
+              split_at: Callable[[float], bool] | None = None,
+              names: dict[int, str] | None = None,
+              speaker_half: dict[int, str] | None = None) -> str:
     """Return ASS subtitle text for the words of one clip (times relative to clip_start).
 
     `split_at(t)` says whether the frame is split-screen at time t; captions then
     sit on the seam between the two speakers instead of in the lower third.
+    `names` maps speaker numbers to names: a name tag appears when that speaker
+    starts talking. `speaker_half` ("top"/"bottom") puts the tag in the speaker's
+    half of a split screen.
     """
     w, h = settings.width, settings.height
     base = _ass_color(settings.caption_color)
@@ -72,6 +77,7 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Caption,{settings.caption_font},{settings.caption_size},{base},{base},&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,3,2,60,60,{margin_v},1
+Style: Name,{settings.caption_font},{int(settings.caption_size * 0.6)},&H00141414,&H00141414,{hi},&H00000000,-1,0,0,0,100,100,1,0,3,14,0,2,60,60,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -109,11 +115,56 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             events.append(
                 f"Dialogue: 0,{_ts(start)},{_ts(end)},Caption,,0,0,0,,{pos}{pop}{' '.join(parts)}"
             )
+    if settings.show_names and names:
+        events += _name_tags(chunks, names, speaker_half or {}, split_at, palette, hi,
+                             clip_end - clip_start, margin_v, settings)
     return header + "\n".join(events) + "\n"
+
+
+def _name_tags(chunks: list[list[Word]], names: dict[int, str], speaker_half: dict[int, str],
+               split_at, palette: list[str], hi: str, duration: float, margin_v: int,
+               settings: ClipSettings) -> list[str]:
+    """A name tag for name_seconds whenever a named speaker starts talking."""
+    w, h, size = settings.width, settings.height, settings.caption_size
+    tags = []
+    prev = None
+    starts = [c[0].start for c in chunks]
+    for ci, chunk in enumerate(chunks):
+        spk = chunk[0].speaker
+        if spk is None or spk == prev:
+            continue
+        prev = spk
+        name = names.get(spk)
+        if not name:
+            continue
+        start = chunk[0].start
+        # Until the tag times out, the next speaker starts, or the clip ends.
+        nxt = next((starts[k] for k in range(ci + 1, len(chunks)) if chunks[k][0].speaker != spk),
+                   duration)
+        end = min(start + settings.name_seconds, nxt, duration)
+        if end - start < 0.4:
+            continue
+        split = bool(split_at and split_at(start))
+        half = speaker_half.get(spk) if split else None
+        if half == "top":
+            pos = f"\\an8\\pos({w // 2},{int(h * 0.06)})"
+        elif half == "bottom":
+            pos = f"\\an2\\pos({w // 2},{int(h * 0.90)})"
+        elif split:  # above the captions on the seam
+            pos = f"\\an2\\pos({w // 2},{h // 2 - int(size * 0.9)})"
+        else:        # just above the captions in the lower third
+            pos = f"\\an2\\pos({w // 2},{h - margin_v - int(size * 1.4)})"
+        box = palette[spk % len(palette)] if settings.speaker_colors else hi
+        tags.append(f"Dialogue: 1,{_ts(start)},{_ts(end)},Name,,0,0,0,,"
+                    f"{{{pos}\\3c{box}\\fad(150,200)}}{_escape(name)}")
+    return tags
 
 
 def write_ass(path: Path, words: list[Word], clip_start: float, clip_end: float,
               settings: ClipSettings,
-              split_at: Callable[[float], bool] | None = None) -> Path:
-    path.write_text(build_ass(words, clip_start, clip_end, settings, split_at), encoding="utf-8")
+              split_at: Callable[[float], bool] | None = None,
+              names: dict[int, str] | None = None,
+              speaker_half: dict[int, str] | None = None) -> Path:
+    path.write_text(build_ass(words, clip_start, clip_end, settings, split_at, names, speaker_half),
+                    encoding="utf-8")
     return path

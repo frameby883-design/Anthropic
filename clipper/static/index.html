@@ -83,6 +83,9 @@
       <label for="spk">Number of speakers (0 = detect)</label>
       <input id="spk" name="num_speakers" type="number" min="0" max="10" value="0">
       <label class="check"><input type="checkbox" name="speaker_colors" checked> A caption colour for each speaker</label>
+      <label class="check"><input type="checkbox" name="show_names" checked> Show speaker names</label>
+      <label for="names">Speaker names (optional, in order of appearance)</label>
+      <input id="names" name="names" type="text" placeholder="e.g. Dana Reyes, Sam — blank lets Claude find them">
       <label for="hl">Caption highlight colour</label>
       <input id="hl" name="caption_highlight" type="color" value="#ffe600" style="height:38px;padding:4px">
       <button class="primary" id="submit" type="submit">Get clips</button>
@@ -104,7 +107,7 @@ $("#form").addEventListener("submit", async (e) => {
   e.preventDefault();
   $("#err").textContent = "";
   const fd = new FormData(e.target);
-  for (const k of ["captions", "reframe", "speaker_colors"]) fd.set(k, e.target[k].checked ? "true" : "false");
+  for (const k of ["captions", "reframe", "speaker_colors", "show_names"]) fd.set(k, e.target[k].checked ? "true" : "false");
   if (!fd.get("file")?.name) fd.delete("file");
   $("#submit").disabled = true;
   try {
@@ -152,7 +155,7 @@ function render(job) {
         <video src="${fileUrl(job, c.video)}" poster="${c.thumbnail ? fileUrl(job, c.thumbnail) : ""}" controls preload="none" playsinline></video>
         <div class="body">
           <div class="top"><span class="score" style="background:${scoreColor(c.score)}">${c.score}</span>
-            <span style="color:var(--muted);font-size:12px">${c.duration.toFixed(0)}s · ${fmt(c.start)}–${fmt(c.end)}${c.layout && c.layout !== "single" ? " · split" : ""}${c.cuts ? ` · ${c.cuts} cuts` : ""}${c.speakers > 1 ? ` · ${c.speakers} speakers` : ""}</span></div>
+            <span style="color:var(--muted);font-size:12px">${c.duration.toFixed(0)}s · ${fmt(c.start)}–${fmt(c.end)}${c.layout && c.layout !== "single" ? " · split" : ""}${c.cuts ? ` · ${c.cuts} cuts` : ""}${c.speaker_names?.length ? ` · ${c.speaker_names.map(esc).join(" & ")}` : c.speakers > 1 ? ` · ${c.speakers} speakers` : ""}</span></div>
           <div class="title">${esc(c.title)}</div>
           <div class="reason">${esc(c.reason)}</div>
           <div class="tags">${c.hashtags.map((h) => "#" + esc(h)).join(" ")}</div>

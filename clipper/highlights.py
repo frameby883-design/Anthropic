@@ -29,7 +29,12 @@ speakers, lines start with a speaker label (S1, S2, ...): use them to keep a \
 question together with its answer and to avoid cutting a speaker off \
 mid-point. Pick clip boundaries \
 from those timestamps: start at the beginning of a sentence and end at the end \
-of one. Clips must not overlap. Score each clip's viral potential from 0 to 100, \
+of one. Clips must not overlap.
+
+Also report each labelled speaker's name, but only when the transcript makes it \
+clear: they introduce themselves, or someone addresses or introduces them by \
+name. Otherwise leave the name empty. Never guess a name from context, voice \
+or topic. Score each clip's viral potential from 0 to 100, \
 honestly: most clips are 40-80, and only exceptional ones go above 90."""
 
 
@@ -43,8 +48,21 @@ class ClipChoice(BaseModel):
     hashtags: list[str] = Field(description="3 to 5 relevant hashtags, without the # sign")
 
 
+class SpeakerName(BaseModel):
+    label: str = Field(description="Speaker label from the transcript, e.g. S1")
+    name: str = Field(description="The speaker's name as said in the video, or an empty string if it is not clear")
+
+
 class ClipChoices(BaseModel):
     clips: list[ClipChoice]
+    speakers: list[SpeakerName] = Field(
+        description="One entry per speaker label in the transcript; empty if there are no labels")
+
+
+@dataclass
+class Selection:
+    clips: list["Highlight"]
+    speaker_names: dict[int, str]  # diarized speaker number -> name, only where known
 
 
 @dataclass
@@ -86,7 +104,7 @@ def format_transcript(segments: list[Segment]) -> str:
 
 def find_highlights(segments: list[Segment], duration: float,
                     settings: ClipSettings, client: anthropic.Anthropic | None = None
-                    ) -> list[Highlight]:
+                    ) -> Selection:
     if not segments:
         raise ValueError("The transcript is empty: no speech was found in this video.")
     client = client or anthropic.Anthropic()
@@ -123,7 +141,12 @@ def find_highlights(segments: list[Segment], duration: float,
                   [h.lstrip("#") for h in c.hashtags])
         for c in response.parsed_output.clips
     ]
-    return refine(raw, segments, duration, settings)
+    names = {}
+    for sp in response.parsed_output.speakers:
+        label, name = sp.label.strip().upper(), " ".join(sp.name.split())[:40]
+        if name and label.startswith("S") and label[1:].isdigit() and int(label[1:]) >= 1:
+            names[int(label[1:]) - 1] = name
+    return Selection(refine(raw, segments, duration, settings), names)
 
 
 def refine(clips: list[Highlight], segments: list[Segment], duration: float,

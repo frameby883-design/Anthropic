@@ -27,6 +27,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--speakers", dest="num_speakers", type=int, default=None,
                    help="Number of people talking, if known (default: work it out)")
     p.add_argument("--no-diarize", action="store_true", help="Skip speaker diarization")
+    p.add_argument("--names", default="",
+                   help='Speaker names in order of first appearance, e.g. "Dana Reyes,Sam" '
+                        "(leave one empty, as in \",Sam\", to let Claude find it)")
+    p.add_argument("--no-names", action="store_true", help="Don't show speaker name tags")
     p.add_argument("--prompt", dest="extra_instructions", default="", help="Extra direction for picking clips")
     p.add_argument("--no-reframe", action="store_true", help="Centre crop instead of following faces")
     p.add_argument("--layout", choices=LAYOUTS, default=d.layout,
@@ -47,6 +51,7 @@ def main(argv: list[str] | None = None) -> int:
         reframe=not a.no_reframe, layout=a.layout, captions=not a.no_captions,
         caption_font=a.caption_font, caption_highlight=a.caption_highlight,
         speaker_colors=not a.no_speaker_colors,
+        show_names=not a.no_names, speaker_names=[n.strip() for n in a.names.split(",")] if a.names else [],
     )
     out = a.out or DATA_DIR / "jobs" / hashlib.sha1(a.source.encode()).hexdigest()[:12]
 

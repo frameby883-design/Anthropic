@@ -11,7 +11,7 @@ import numpy as np
 from .captions import write_ass
 from .config import ClipSettings
 from .ingest import probe
-from .reframe import SPLIT, FaceDetector, LayoutPlan, crop_geometry, plan_layout
+from .reframe import LEFT, SPLIT, FaceDetector, LayoutPlan, crop_geometry, plan_layout
 from .transcribe import Word
 
 
@@ -28,8 +28,13 @@ def cut(source: Path, start: float, end: float, out: Path) -> Path:
 
 def render_clip(source: Path, start: float, end: float, words: list[Word],
                 out_dir: Path, name: str, settings: ClipSettings,
-                detector: FaceDetector | None = None, turns: list | None = None) -> dict:
-    """Render one clip. `turns` are diarized speaker turns relative to `start`."""
+                detector: FaceDetector | None = None, turns: list | None = None,
+                names: dict[int, str] | None = None) -> dict:
+    """Render one clip.
+
+    `turns` are diarized speaker turns relative to `start`; `names` maps speaker
+    numbers to names for on-screen name tags.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     segment = cut(source, start, end, out_dir / f"{name}.segment.mp4")
     info = probe(segment)
@@ -43,8 +48,12 @@ def render_clip(source: Path, start: float, end: float, words: list[Word],
 
     ass_name = f"{name}.ass"
     if settings.captions:
+        halves = {}
+        if plan is not None:
+            halves = {spk: "top" if side == LEFT else "bottom"
+                      for spk, side in plan.speaker_sides.items()}
         write_ass(out_dir / ass_name, words, start, end, settings,
-                  plan.split_at(fps) if plan is not None else None)
+                  plan.split_at(fps) if plan is not None else None, names, halves)
 
     out_name = f"{name}.mp4"
     cmd = [

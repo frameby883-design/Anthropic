@@ -98,6 +98,8 @@ async def create_job(
     num_speakers: int = Form(0),  # 0 = work it out
     caption_highlight: str = Form("#FFE600"),
     speaker_colors: bool = Form(True),
+    show_names: bool = Form(True),
+    names: str = Form(""),  # comma-separated, in speaker order
 ):
     if not url and not (file and file.filename):
         raise HTTPException(400, "Give a video URL or upload a file")
@@ -133,6 +135,7 @@ async def create_job(
         extra_instructions=prompt, captions=captions, reframe=reframe, layout=layout,
         num_speakers=num_speakers or None,
         caption_highlight=caption_highlight, speaker_colors=speaker_colors,
+        show_names=show_names, speaker_names=[n.strip()[:40] for n in names.split(",")][:10] if names.strip() else [],
     )
     job = {"id": job_id, "source": source, "label": label, "status": "queued",
            "stage": "Waiting in queue", "progress": 0.0, "settings": settings.to_dict(),
