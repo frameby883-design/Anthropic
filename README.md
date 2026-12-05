@@ -45,6 +45,27 @@ The first run downloads the Whisper model (from Hugging Face), the face model
 (from the OpenCV model zoo on GitHub) and the diarization models (from the
 sherpa-onnx releases on GitHub) into `data/models/`.
 
+## Scheduled publishing
+
+Each clip card has a **Schedule** button. Pick YouTube Shorts, TikTok and/or Instagram Reels, a date and time (in your own time zone), and a title and caption, which start as the clip's title and hashtags. Or post right away. **Schedule all clips** spreads a whole project out: one clip every N hours, best-scoring first, each with its own caption. The **Publishing** panel shows the queue with each post's status and a link once it's live. You can cancel a post, or retry one that failed.
+
+To connect accounts, register your own developer app on each platform and set its credentials before you start the server. Then click **Connect** in the Publishing panel:
+
+| Platform | Environment variables | What to set up |
+|---|---|---|
+| YouTube | `CLIPPER_YOUTUBE_CLIENT_ID`, `CLIPPER_YOUTUBE_CLIENT_SECRET` | A Google Cloud OAuth client (web application) with the YouTube Data API v3 enabled |
+| TikTok | `CLIPPER_TIKTOK_CLIENT_KEY`, `CLIPPER_TIKTOK_CLIENT_SECRET` | A TikTok for Developers app with Login Kit and the Content Posting API (direct post) |
+| Instagram | `CLIPPER_INSTAGRAM_APP_ID`, `CLIPPER_INSTAGRAM_APP_SECRET` | A Meta app using the Instagram API with Instagram Login; the Instagram account must be a professional (business or creator) account |
+
+Register `<your address>/api/accounts/<platform>/callback` as the redirect URI (`youtube`, `tiktok` or `instagram`). TikTok and Instagram only accept HTTPS addresses, so put the server behind HTTPS and set `CLIPPER_PUBLIC_URL` to that address. Tokens are stored in `data/accounts.json`, readable only by your user, and are refreshed automatically.
+
+How posting works:
+- **YouTube:** a resumable upload as a public Short (vertical and under 3 minutes); `#Shorts` is added to the title.
+- **TikTok:** a direct post through the Content Posting API. Until TikTok has audited your app, posts can only be private, and Clipper uses private in that case.
+- **Instagram:** a Reel, uploaded resumably and published once Instagram has processed it.
+
+Clipper uploads when a post falls due, so it needs to be running: a background thread in the web server checks every 20 s. Without the server, run `python -m clipper publish-due` from cron; `CLIPPER_SCHEDULER=0` turns the thread off. Rate limits, outages and network errors are retried 3 times, after 2, 10 and 30 minutes. Refusals, such as a rejected caption or an expired sign-in, fail at once with the platform's message. If a clip is being re-rendered when its post falls due, the post waits for the new version. If the server stops during an upload, that post is marked failed rather than retried, because it may already be live.
+
 ## Use it
 
 Web app (upload or paste a link, watch progress, then preview, edit, download and copy captions):
@@ -63,7 +84,7 @@ python -m clipper "https://www.youtube.com/watch?v=..." -n 5 --min 20 --max 60 -
 
 Run `python -m clipper --help` for every option: Whisper model size, language, layout, font, highlight colour, `--no-reframe` and `--no-captions`.
 
-Environment variables: `CLIPPER_DATA_DIR`, `CLIPPER_MODELS_DIR`, `CLIPPER_WHISPER_MODEL`, `CLIPPER_CLAUDE_MODEL`, `CLIPPER_EMOJI_FONT`, `CLIPPER_LIBRARY_DIR`, `PEXELS_API_KEY` (optional).
+Environment variables: `CLIPPER_DATA_DIR`, `CLIPPER_MODELS_DIR`, `CLIPPER_WHISPER_MODEL`, `CLIPPER_CLAUDE_MODEL`, `CLIPPER_EMOJI_FONT`, `CLIPPER_LIBRARY_DIR`, `PEXELS_API_KEY` (optional), `CLIPPER_PUBLIC_URL`, `CLIPPER_SCHEDULER`, and the platform app credentials listed under Scheduled publishing.
 
 ## Tests
 
@@ -86,6 +107,7 @@ or API key. `CLIPPER_NETWORK_TESTS=1` also runs a real diarization test, which d
 | `clipper/styles.py` | Caption style presets |
 | `clipper/captions.py` | ASS karaoke-style captions |
 | `clipper/emphasis.py` | Keyword and emoji choice, and drawing emoji onto frames |
+| `clipper/publish.py` | Account connection (OAuth), uploads to YouTube, TikTok and Instagram, and the publishing schedule |
 | `clipper/media.py` | Media library, B-roll matching and compositing, Pexels, music bed mixing |
 | `clipper/render.py` | Cut, crop, burn captions, encode |
 | `clipper/pipeline.py` | Runs the stages end to end; re-renders one clip after an edit |
@@ -94,5 +116,4 @@ or API key. `CLIPPER_NETWORK_TESTS=1` also runs a real diarization test, which d
 ## Roadmap ideas
 
 - More editing: split or merge clips, add a clip by hand, undo to an earlier version
-- Scheduled publishing to TikTok, YouTube and Instagram
 - A GPU worker queue (Redis or Celery) and object storage for multiple users

@@ -33,6 +33,11 @@ def empty_library(tmp_path_factory, monkeypatch):
     root = tmp_path_factory.mktemp("library")
     monkeypatch.setattr(media, "LIBRARY_DIR", root)
     monkeypatch.delenv("PEXELS_API_KEY", raising=False)
+    # ...and its own accounts and schedule, with no background publisher.
+    from clipper import publish
+    monkeypatch.setattr(publish, "ACCOUNTS_FILE", root / "accounts.json")
+    monkeypatch.setattr(publish, "SCHEDULE_FILE", root / "schedule.json")
+    monkeypatch.setenv("CLIPPER_SCHEDULER", "0")
     return root
 
 
@@ -969,3 +974,272 @@ def test_server_media_library(empty_library, tmp_path, monkeypatch):
         job = c.post("/api/jobs", data={**base, "music_mood": "chill", "music_track": "song.wav",
                                         "broll": "false"}).json()
         assert job["settings"]["music_track"] == "song.wav" and job["settings"]["broll"] is False
+
+
+# --- Scheduled publishing -----------------------------------------------------------
+
+import os
+import shutil
+import time
+import httpx
+from clipper import publish
+
+
+class FakePlatforms:
+    """Just enough of the YouTube, TikTok and Instagram APIs, recording every request."""
+
+    def __init__(self):
+        self.requests: list[httpx.Request] = []
+        self.fail: dict[str, httpx.Response] = {}   # path -> canned failure (used once)
+        self.tiktok_privacy = ["PUBLIC_TO_EVERYONE", "SELF_ONLY"]
+        self.polls = 0
+
+    def client(self) -> httpx.Client:
+        return httpx.Client(transport=httpx.MockTransport(self.handle))
+
+    def handle(self, req: httpx.Request) -> httpx.Response:
+        self.requests.append(req)
+        path = req.url.path
+        if path in self.fail:
+            return self.fail.pop(path)
+        host = req.url.host
+        j = lambda body, **kw: httpx.Response(200, json=body, **kw)  # noqa: E731
+        ok = {"code": "ok", "message": ""}
+        if host == "oauth2.googleapis.com":
+            return j({"access_token": "yt-access", "refresh_token": "yt-refresh", "expires_in": 3600})
+        if path == "/youtube/v3/channels":
+            return j({"items": [{"id": "UC1", "snippet": {"title": "Dana Talks"}}]})
+        if path == "/upload/youtube/v3/videos":
+            return httpx.Response(200, headers={"Location": "https://www.googleapis.com/upload/session/1"})
+        if path == "/upload/session/1":
+            return j({"id": "abc123"})
+        if path == "/v2/oauth/token/":
+            return j({"access_token": "tt-access", "refresh_token": "tt-refresh", "expires_in": 86400,
+                      "refresh_expires_in": 31536000, "open_id": "open1"})
+        if path == "/v2/user/info/":
+            return j({"data": {"user": {"display_name": "dana"}}, "error": ok})
+        if path == "/v2/post/publish/creator_info/query/":
+            return j({"data": {"privacy_level_options": self.tiktok_privacy}, "error": ok})
+        if path == "/v2/post/publish/video/init/":
+            return j({"data": {"publish_id": "p1", "upload_url": "https://open-upload.tiktokapis.com/up/1"},
+                      "error": ok})
+        if host == "open-upload.tiktokapis.com":
+            return httpx.Response(201)
+        if path == "/v2/post/publish/status/fetch/":
+            self.polls += 1
+            st = "PROCESSING_UPLOAD" if self.polls < 2 else "PUBLISH_COMPLETE"
+            return j({"data": {"status": st, "publicaly_available_post_id": [777]}, "error": ok})
+        if path == "/oauth/access_token":
+            return j({"access_token": "ig-short", "user_id": 42})
+        if path == "/access_token":
+            return j({"access_token": "ig-long", "expires_in": 5184000})
+        if path == "/v21.0/me":
+            return j({"user_id": 42, "username": "dana.ig"})
+        if path == "/v21.0/42/media":
+            return j({"id": "c9", "uri": "https://rupload.facebook.com/ig-api-upload/v21.0/c9"})
+        if host == "rupload.facebook.com":
+            return j({"success": True})
+        if path == "/v21.0/c9":
+            self.polls += 1
+            return j({"status_code": "IN_PROGRESS" if self.polls < 2 else "FINISHED"})
+        if path == "/v21.0/42/media_publish":
+            return j({"id": "m5"})
+        if path == "/v21.0/m5":
+            return j({"permalink": "https://www.instagram.com/reel/XYZ/"})
+        return httpx.Response(404, json={"error": {"message": f"unexpected {req.method} {req.url}"}})
+
+    def find(self, path: str) -> list[httpx.Request]:
+        return [r for r in self.requests if r.url.path == path]
+
+
+@pytest.fixture
+def platforms(monkeypatch):
+    for p in publish.PLATFORMS.values():
+        monkeypatch.setenv(p.id_env, f"{p.id}-id")
+        monkeypatch.setenv(p.secret_env, f"{p.id}-secret")
+    monkeypatch.setattr(publish, "_sleep", lambda s: None)
+    fake = FakePlatforms()
+    monkeypatch.setattr(publish, "_client", fake.client)
+    return fake
+
+
+def connect_all(fake):
+    for pid in publish.PLATFORMS:
+        url = publish.auth_url(pid, f"https://clipper.example/api/accounts/{pid}/callback")
+        state = dict(httpx.URL(url).params)["state"]
+        assert publish.check_state(pid, state) and not publish.check_state(pid, state)  # one use only
+        publish.connect(pid, "code", "https://clipper.example/cb", fake.client())
+
+
+def test_connect_accounts(platforms, empty_library):
+    yt = httpx.URL(publish.auth_url("youtube", "https://x/cb")).params
+    assert yt["access_type"] == "offline" and "youtube.upload" in yt["scope"] and yt["client_id"] == "youtube-id"
+    assert httpx.URL(publish.auth_url("tiktok", "https://x/cb")).params["client_key"] == "tiktok-id"
+    assert not publish.check_state("tiktok", "forged")
+    connect_all(platforms)
+    status = {a["id"]: a for a in publish.accounts_status()}
+    assert {k: v["name"] for k, v in status.items()} == {"youtube": "Dana Talks", "tiktok": "dana",
+                                                        "instagram": "dana.ig"}
+    assert "access_token" not in json.dumps(status)  # tokens never leave the server
+    assert publish.load_accounts()["instagram"]["access_token"] == "ig-long"  # the long-lived one
+    assert oct(os.stat(publish.ACCOUNTS_FILE).st_mode & 0o777) == "0o600"
+    os.environ.pop("CLIPPER_TIKTOK_CLIENT_KEY")
+    with pytest.raises(publish.PublishError, match="CLIPPER_TIKTOK_CLIENT_KEY"):
+        publish.auth_url("tiktok", "https://x/cb")
+
+
+def test_expired_tokens_are_refreshed(platforms, empty_library):
+    connect_all(platforms)
+    acc = publish.load_accounts()["youtube"]
+    acc.update(access_token="old", expires_at=time.time() - 10)
+    publish.save_account("youtube", acc)
+    assert publish.token("youtube", platforms.client())["access_token"] == "yt-access"
+    assert publish.load_accounts()["youtube"]["expires_at"] > time.time() + 3000
+    tt = publish.load_accounts()["tiktok"]
+    tt.update(expires_at=0, refresh_expires_at=0)
+    publish.save_account("tiktok", tt)
+    with pytest.raises(publish.PublishError, match="connect the account again") as e:
+        publish.token("tiktok", platforms.client())
+    assert not e.value.retry
+    publish.save_account("tiktok", None)
+    with pytest.raises(publish.PublishError, match="No TikTok account"):
+        publish.token("tiktok", platforms.client())
+
+
+def test_publishers(platforms, empty_library, tmp_path, monkeypatch):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(os.urandom(3500))
+    post = {"caption": "Talent is a myth\n\n#success #mindset", "title": "Talent is a myth",
+            "hashtags": ["success", "mindset"]}
+    connect_all(platforms)
+    c = platforms.client()
+    accs = publish.load_accounts()
+
+    assert publish.publish_youtube(c, accs["youtube"], video, post) == "https://youtube.com/shorts/abc123"
+    meta = json.loads(platforms.find("/upload/youtube/v3/videos")[0].content)
+    assert meta["snippet"]["title"] == "Talent is a myth #Shorts" and meta["status"]["privacyStatus"] == "public"
+    assert len(platforms.find("/upload/session/1")[0].content) == 3500
+
+    monkeypatch.setattr(publish, "TIKTOK_CHUNK", 1000)  # 3500 bytes: chunks of 1000, 1000, 1500
+    url = publish.publish_tiktok(c, accs["tiktok"], video, post)
+    assert url == "https://www.tiktok.com/@dana/video/777"
+    init = json.loads(platforms.find("/v2/post/publish/video/init/")[0].content)
+    assert init["source_info"] == {"source": "FILE_UPLOAD", "video_size": 3500, "chunk_size": 1000,
+                                   "total_chunk_count": 3}
+    ups = platforms.find("/up/1")
+    assert [r.headers["content-range"] for r in ups] == ["bytes 0-999/3500", "bytes 1000-1999/3500",
+                                                         "bytes 2000-3499/3500"]
+    assert b"".join(r.content for r in ups) == video.read_bytes()
+    platforms.tiktok_privacy, platforms.polls = ["SELF_ONLY"], 0  # an app TikTok hasn't audited
+    assert publish.publish_tiktok(c, accs["tiktok"], video, post).endswith("#private")
+    assert json.loads(platforms.find("/v2/post/publish/video/init/")[-1].content)[
+        "post_info"]["privacy_level"] == "SELF_ONLY"
+
+    platforms.polls = 0
+    assert publish.publish_instagram(c, accs["instagram"], video, post) == "https://www.instagram.com/reel/XYZ/"
+    up = [r for r in platforms.requests if r.url.host == "rupload.facebook.com"][0]
+    assert up.headers["authorization"] == "OAuth ig-long" and up.headers["file_size"] == "3500"
+    assert dict(platforms.find("/v21.0/42/media")[0].url.params)["media_type"] == "REELS"
+
+
+def make_job(finished_job, jobs: Path, job_id="abc123", status="done") -> dict:
+    shutil.copytree(finished_job, jobs / job_id)
+    manifest = pipeline.load_manifest(jobs / job_id)
+    job = {"id": job_id, "created": 1.0, "source": "x", "label": "x", "status": status, "stage": "Done",
+           "progress": 1.0, "settings": manifest["settings"], "clips": manifest["clips"], "error": None}
+    (jobs / job_id / "job.json").write_text(json.dumps(job))
+    return job
+
+
+def test_run_due_publishes_retries_and_gives_up(platforms, empty_library, finished_job, tmp_path_factory):
+    jobs = tmp_path_factory.mktemp("jobs")
+    job = make_job(finished_job, jobs)
+    connect_all(platforms)
+    clip = {**job["clips"][0], "id": job["clips"][0]["id"]}
+    later = publish.add_posts("abc123", [clip], ["youtube"], time.time() + 3600)
+    posts = publish.add_posts("abc123", [clip], ["youtube", "tiktok", "instagram"], 0)
+    assert posts[0]["caption"] == "First\n\n#a" and all(p["next_try"] <= time.time() for p in posts)
+    platforms.fail["/v2/post/publish/video/init/"] = httpx.Response(503, text="busy")
+    platforms.fail["/v21.0/42/media"] = httpx.Response(400, json={"error": {"message": "Bad caption"}})
+    done = {p["platform"]: p for p in publish.run_due(jobs, client=platforms.client())}
+    assert done["youtube"]["status"] == "published" and done["youtube"]["url"].startswith("https://youtube.com/")
+    assert done["tiktok"]["status"] == "scheduled" and done["tiktok"]["next_try"] > time.time() + 60
+    assert "503" in done["tiktok"]["error"] and done["tiktok"]["attempts"] == 1
+    assert done["instagram"]["status"] == "failed" and "Bad caption" in done["instagram"]["error"]
+    assert {p["id"] for p in publish.load_schedule() if p["status"] == "scheduled"} == {
+        later[0]["id"], done["tiktok"]["id"]}  # the later post wasn't touched
+    # Retried when due, it goes out; the uploaded file is the clip's current version.
+    publish.update_post(done["tiktok"]["id"], next_try=0)
+    again = publish.run_due(jobs, client=platforms.client())
+    assert [p["status"] for p in again] == ["published"] and again[0]["attempts"] == 2
+    # Network errors are retried up to MAX_ATTEMPTS, then the post fails.
+    post = publish.add_posts("abc123", [clip], ["youtube"], 0)[0]
+    broken = httpx.Client(transport=httpx.MockTransport(lambda r: (_ for _ in ()).throw(httpx.ConnectError("down"))))
+    for _ in range(publish.MAX_ATTEMPTS):
+        publish.update_post(post["id"], next_try=0)
+        result = publish.run_due(jobs, client=broken)[0]
+    assert result["status"] == "failed" and result["attempts"] == publish.MAX_ATTEMPTS
+    # A clip being re-rendered waits without using up an attempt.
+    j = json.loads((jobs / "abc123" / "job.json").read_text())
+    j["clips"][0]["rendering"] = True
+    (jobs / "abc123" / "job.json").write_text(json.dumps(j))
+    post = publish.add_posts("abc123", [clip], ["youtube"], 0)[0]
+    waiting = publish.run_due(jobs, client=platforms.client())[0]
+    assert waiting["status"] == "scheduled" and waiting["attempts"] == 0
+    # After a crash mid-upload, the post isn't retried on its own (it may have gone out).
+    publish.update_post(post["id"], status="publishing")
+    publish.recover()
+    stuck = [p for p in publish.load_schedule() if p["id"] == post["id"]][0]
+    assert stuck["status"] == "failed" and "posted twice" in stuck["error"]
+
+
+def test_add_posts_spreads_clips(empty_library):
+    clips = [{"id": f"clip_0{i}", "title": f"T{i}", "hashtags": ["x"]} for i in range(3)]
+    t0 = time.time() + 7200
+    posts = publish.add_posts("j", clips, ["youtube", "tiktok"], t0, every_hours=24, caption="ignored")
+    assert [(p["clip_id"], p["platform"]) for p in posts][:3] == [
+        ("clip_00", "youtube"), ("clip_00", "tiktok"), ("clip_01", "youtube")]
+    assert posts[2]["publish_at"] == pytest.approx(t0 + 86400) and posts[4]["publish_at"] == pytest.approx(t0 + 172800)
+    assert posts[0]["caption"] == "T0\n\n#x"  # with several clips, each keeps its own caption
+
+
+def test_server_publishing(platforms, empty_library, finished_job, tmp_path_factory, monkeypatch):
+    from fastapi.testclient import TestClient
+    import clipper.server as server
+    jobs = tmp_path_factory.mktemp("jobs")
+    monkeypatch.setattr(server, "JOBS_DIR", jobs)
+    make_job(finished_job, jobs)
+    make_job(finished_job, jobs, "busy1", status="running")
+    monkeypatch.setattr(server._queue, "put", lambda task: None)
+    with TestClient(server.app, follow_redirects=False) as c:
+        accts = c.get("/api/accounts").json()
+        assert [a["connected"] for a in accts] == [False] * 3 and all(a["configured"] for a in accts)
+        r = c.get("/api/accounts/youtube/connect")
+        assert r.status_code == 307 and r.headers["location"].startswith("https://accounts.google.com/")
+        loc = httpx.URL(r.headers["location"])
+        assert loc.params["redirect_uri"] == "http://testserver/api/accounts/youtube/callback"
+        assert c.get("/api/accounts/youtube/callback?code=x&state=forged").status_code == 400
+        r = c.get(f"/api/accounts/youtube/callback?code=x&state={loc.params['state']}")
+        assert r.status_code == 200 and "Dana Talks" in r.text
+        assert c.get("/api/accounts/myspace/connect").status_code == 404
+
+        when = "2027-03-02T18:00:00+01:00"
+        base = {"job_id": "abc123", "clips": ["clip_01"], "platforms": ["youtube"], "publish_at": when}
+        assert c.post("/api/schedule", json={**base, "job_id": "busy1"}).status_code == 409
+        assert c.post("/api/schedule", json={**base, "publish_at": "2031-01-01T00:00:00Z"}).status_code == 400
+        assert c.post("/api/schedule", json={**base, "clips": ["clip_99"]}).status_code == 404
+        assert c.post("/api/schedule", json={**base, "platforms": ["tiktok"]}).status_code == 400  # not connected
+        assert c.post("/api/schedule", json={**base, "publish_at": "2027-03-02T18:00:00"}).status_code == 400
+        r = c.post("/api/schedule", json={**base, "caption": "Hi #there", "title": "My title"})
+        assert r.status_code == 200, r.text
+        posts = r.json()
+        assert posts[0]["publish_at"] == pytest.approx(1804006800) and posts[0]["caption"] == "Hi #there"
+        pid = posts[0]["id"]
+        moved = c.patch(f"/api/schedule/{pid}", json={"publish_at": "2027-03-03T09:00:00Z"}).json()
+        assert moved["publish_at"] == pytest.approx(1804064400) and moved["next_try"] == moved["publish_at"]
+        assert c.delete(f"/api/schedule/{pid}").json()["status"] == "cancelled"
+        assert c.patch(f"/api/schedule/{pid}", json={"caption": "x"}).status_code == 409
+        assert c.post(f"/api/schedule/{pid}/retry").json()["status"] == "scheduled"
+        assert c.delete("/api/schedule/nope").status_code == 404
+        assert [p["id"] for p in c.get("/api/schedule").json()] == [pid]
+        assert c.delete("/api/accounts/youtube").json()[0]["connected"] is False

@@ -19,14 +19,17 @@ from pathlib import Path
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import DATA_DIR, LAYOUTS, ClipSettings
 from .styles import PRESETS
-from . import media, pipeline
+import os
+from datetime import datetime
+
+from . import media, pipeline, publish
 from .pipeline import run
 
 JOBS_DIR = DATA_DIR / "jobs"
@@ -126,7 +129,12 @@ async def _lifespan(app: FastAPI):
                 _set_clip(job["id"], pipeline.clip_id_of(clip), rendering=False,
                           edit_error="The server restarted before this edit finished; save it again.")
     threading.Thread(target=_worker, daemon=True).start()
+    publish.recover()
+    stop = threading.Event()
+    if os.environ.get("CLIPPER_SCHEDULER", "1") != "0":
+        threading.Thread(target=publish.scheduler, args=(JOBS_DIR, stop), daemon=True).start()
     yield
+    stop.set()
 
 
 app = FastAPI(title="Clipper", lifespan=_lifespan)
@@ -331,6 +339,138 @@ def remove_from_library(kind: str, path: str):
         raise HTTPException(404)
     target.unlink()
     return get_library()
+
+
+# --- Publishing -----------------------------------------------------------------
+
+def _redirect_uri(request: Request, platform: str) -> str:
+    base = os.environ.get("CLIPPER_PUBLIC_URL") or str(request.base_url)
+    return f"{base.rstrip('/')}/api/accounts/{platform}/callback"
+
+
+def _platform(platform: str) -> str:
+    if platform not in publish.PLATFORMS:
+        raise HTTPException(404, "No such platform")
+    return platform
+
+
+@app.get("/api/accounts")
+def list_accounts():
+    return publish.accounts_status()
+
+
+@app.get("/api/accounts/{platform}/connect")
+def connect_account(platform: str, request: Request):
+    try:
+        return RedirectResponse(publish.auth_url(_platform(platform), _redirect_uri(request, platform)))
+    except publish.PublishError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/accounts/{platform}/callback")
+def account_callback(platform: str, request: Request, code: str = "", state: str = "", error: str = ""):
+    _platform(platform)
+    if error or not code:
+        return _done_page(f"Not connected: {error or 'no authorisation code'}")
+    if not publish.check_state(platform, state):
+        return _done_page("Not connected: the sign-in link expired or didn't come from this app. Try again.")
+    try:
+        acc = publish.connect(platform, code, _redirect_uri(request, platform))
+    except Exception as exc:
+        return _done_page(f"Not connected: {exc}")
+    return _done_page(f"Connected {publish.PLATFORMS[platform].label} as {acc.get('name')}.", ok=True)
+
+
+def _done_page(message: str, ok: bool = False) -> HTMLResponse:
+    from html import escape
+    return HTMLResponse(
+        f"<!doctype html><meta charset=utf-8><title>Clipper</title>"
+        f"<body style='font-family:system-ui;background:#0e0f13;color:#eee;padding:40px'>"
+        f"<p>{escape(message)}</p><p><a style='color:#ffe600' href='/'>Back to Clipper</a></p>"
+        + ("<script>setTimeout(()=>location.href='/',1500)</script>" if ok else ""), 200 if ok else 400)
+
+
+@app.delete("/api/accounts/{platform}")
+def disconnect_account(platform: str):
+    publish.save_account(_platform(platform), None)
+    return publish.accounts_status()
+
+
+class ScheduleRequest(BaseModel):
+    job_id: str
+    clips: list[str] = Field(min_length=1, max_length=50)
+    platforms: list[str] = Field(min_length=1)
+    publish_at: datetime | None = None       # with a time zone; None = now
+    every_hours: float = Field(0, ge=0, le=24 * 30)
+    caption: str | None = Field(None, max_length=5000)
+    title: str | None = Field(None, max_length=100)
+
+
+@app.get("/api/schedule")
+def list_schedule():
+    return sorted(publish.load_schedule(), key=lambda p: p["publish_at"])
+
+
+@app.post("/api/schedule")
+def schedule_posts(req: ScheduleRequest):
+    job = _read(req.job_id)
+    if job["status"] != "done":
+        raise HTTPException(409, "Clips can be scheduled once the project has finished")
+    by_id = {pipeline.clip_id_of(c): {**c, "id": pipeline.clip_id_of(c)} for c in job["clips"]}
+    missing = [c for c in req.clips if c not in by_id]
+    if missing:
+        raise HTTPException(404, f"No such clip: {', '.join(missing)}")
+    connected = {a["id"] for a in publish.accounts_status() if a["connected"]}
+    for p in req.platforms:
+        if p not in publish.PLATFORMS:
+            raise HTTPException(400, f"Unknown platform {p}")
+        if p not in connected:
+            raise HTTPException(400, f"Connect a {publish.PLATFORMS[p].label} account first")
+    if req.publish_at is not None and req.publish_at.tzinfo is None:
+        raise HTTPException(400, "publish_at needs a time zone, e.g. 2026-12-24T18:00:00+01:00")
+    at = req.publish_at.timestamp() if req.publish_at else time.time()
+    if at > time.time() + 365 * 86400:
+        raise HTTPException(400, "Schedule at most a year ahead")
+    clips = [by_id[c] for c in req.clips]
+    return publish.add_posts(req.job_id, clips, list(dict.fromkeys(req.platforms)), at,
+                             req.every_hours, req.caption, req.title)
+
+
+class PostUpdate(BaseModel):
+    publish_at: datetime | None = None
+    caption: str | None = Field(None, max_length=5000)
+
+
+@app.patch("/api/schedule/{post_id}")
+def reschedule(post_id: str, upd: PostUpdate):
+    fields = {}
+    if upd.publish_at is not None:
+        if upd.publish_at.tzinfo is None:
+            raise HTTPException(400, "publish_at needs a time zone")
+        fields["publish_at"] = fields["next_try"] = max(time.time(), upd.publish_at.timestamp())
+    if upd.caption is not None:
+        fields["caption"] = upd.caption
+    return _change_post(post_id, ("scheduled",), **fields)
+
+
+@app.delete("/api/schedule/{post_id}")
+def cancel_post(post_id: str):
+    return _change_post(post_id, ("scheduled", "failed"), status="cancelled")
+
+
+@app.post("/api/schedule/{post_id}/retry")
+def retry_post(post_id: str):
+    return _change_post(post_id, ("failed", "cancelled"), status="scheduled", next_try=time.time(),
+                        attempts=0, error=None)
+
+
+def _change_post(post_id: str, allowed: tuple[str, ...], **fields) -> dict:
+    try:
+        return publish.update_post(post_id, allowed, **fields)
+    except KeyError:
+        raise HTTPException(404, "No such post")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
 
 
 @app.get("/api/styles")

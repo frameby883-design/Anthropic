@@ -103,6 +103,24 @@
   .lib .add { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px; margin-top: 8px; }
   .lib .add input, .lib .add select { font-size: 12px; padding: 6px; }
   .media-note { color: var(--muted); font-size: 12px; }
+  .acct { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 0;
+    border-bottom: 1px solid var(--line); font-size: 13px; }
+  .acct small { display: block; color: var(--muted); font-size: 12px; }
+  .acct a, .acct button { font-size: 12px; padding: 6px 10px; border-radius: 8px; background: #23262f;
+    color: var(--text); text-decoration: none; font-weight: 600; white-space: nowrap; }
+  .queue li { flex-wrap: wrap; align-items: center; }
+  .queue .when { color: var(--text); font-variant-numeric: tabular-nums; }
+  .pill { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .pill.published { color: #3DFF6E; border-color: #3DFF6E55; }
+  .pill.failed { color: var(--low); border-color: currentColor; }
+  .pill.publishing { color: var(--accent); border-color: currentColor; }
+  .queue .err { flex-basis: 100%; color: var(--low); font-size: 12px; }
+  #sched { position: fixed; inset: 0; background: rgba(0,0,0,.7); display: none; z-index: 11; overflow: auto; }
+  #sched.open { display: block; }
+  #sched .box { max-width: 520px; margin: 60px auto; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 14px; padding: 20px; }
+  #sched textarea { min-height: 110px; }
+  .plats { display: flex; gap: 14px; flex-wrap: wrap; margin: 6px 0 4px; }
 </style>
 </head>
 <body>
@@ -154,6 +172,11 @@
       <button class="primary" id="submit" type="submit">Get clips</button>
       <div class="error" id="err"></div>
     </form>
+    <div class="panel lib" id="accounts-panel">
+      <h2 style="margin:0">Publishing</h2>
+      <div id="accounts"></div>
+      <h3>Queue</h3><ul class="queue" id="queue"></ul>
+    </div>
     <div class="panel lib" id="lib">
       <h2 style="margin:0">Media library</h2>
       <p class="media-note" id="lib-note"></p>
@@ -169,6 +192,29 @@
   </section>
   <section id="view"><div class="empty">Add a video to get started. Clips appear here.</div></section>
 </main>
+<div id="sched" role="dialog" aria-modal="true" aria-labelledby="sc-title">
+  <div class="box">
+    <h2 id="sc-title" style="margin:0 0 12px">Schedule</h2>
+    <label>Post to</label>
+    <div class="plats" id="sc-plats"></div>
+    <p class="media-note" id="sc-noacct"></p>
+    <label for="sc-at" id="sc-at-label">When</label>
+    <input id="sc-at" type="datetime-local">
+    <div id="sc-every-row"><label for="sc-every">Then one clip every (hours)</label>
+      <input id="sc-every" type="number" min="0" max="720" step="0.5" value="24"></div>
+    <div id="sc-single">
+      <label for="sc-title-in">YouTube title</label><input id="sc-title-in" maxlength="100">
+      <label for="sc-caption">Caption</label><textarea id="sc-caption" maxlength="5000"></textarea>
+    </div>
+    <p class="media-note" id="sc-multi-note">Each clip is posted with its own title and hashtags, best-scoring clip first.</p>
+    <p class="media-note">Clipper uploads at that time, so leave the server running (or run <code>python -m clipper publish-due</code> from cron).</p>
+    <div class="foot" style="display:flex;gap:8px;margin-top:12px">
+      <button class="small" id="sc-cancel" style="flex:1">Cancel</button>
+      <button class="small" id="sc-now" style="flex:1">Post now</button>
+      <button class="primary" id="sc-go" style="flex:2;margin:0">Schedule</button></div>
+    <div class="error" id="sc-err"></div>
+  </div>
+</div>
 <div id="editor" role="dialog" aria-modal="true" aria-labelledby="ed-title">
   <div class="ed">
     <header><h2 id="ed-title" style="margin:0">Edit clip</h2><button class="small" id="ed-close">Close</button></header>
@@ -281,7 +327,9 @@ function render(job) {
       <div class="bar"><div style="width:${job.progress * 100}%"></div></div>
       <p style="color:var(--muted);font-size:13px">Transcription runs on this machine and can take a while for long videos.</p></div>`;
   } else {
-    $("#view").innerHTML = `<div class="status"><h2 style="margin:0">${job.clips.length} clips · ${esc(job.label)}</h2></div>
+    $("#view").innerHTML = `<div class="status" style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+      <h2 style="margin:0">${job.clips.length} clips · ${esc(job.label)}</h2>
+      <button class="small" id="sched-all">Schedule all clips…</button></div>
     <div class="grid">${job.clips.map((c, i) => `
       <article class="clip">
         ${c.rendering ? '<div class="busy">Re-rendering…</div>' : ""}
@@ -298,10 +346,13 @@ function render(job) {
             <a href="${fileUrl(job, c.video)}" download="${esc(c.title).replace(/[^\w -]/g, "")}.mp4">Download</a>
             <button data-i="${i}" class="copy">Copy caption</button>
             <button data-i="${i}" class="edit" ${c.rendering ? "disabled" : ""}>Edit</button>
+            <button data-i="${i}" class="sched">Schedule</button>
           </div>
         </div>
       </article>`).join("")}</div>`;
     document.querySelectorAll(".edit").forEach((b) => b.onclick = () => openEditor(job, job.clips[b.dataset.i]));
+    document.querySelectorAll(".sched").forEach((b) => b.onclick = () => openSchedule(job, [job.clips[b.dataset.i]]));
+    $("#sched-all").onclick = () => openSchedule(job, job.clips);
     document.querySelectorAll(".copy").forEach((b) => b.onclick = () => {
       const c = job.clips[b.dataset.i];
       navigator.clipboard.writeText(`${c.title}\n\n${c.hashtags.map((h) => "#" + h).join(" ")}`);
@@ -481,6 +532,90 @@ $("#ed-save").onclick = async () => {
   } catch (err) { $("#ed-err").textContent = err.message; }
   finally { $("#ed-save").disabled = false; }
 };
+
+// ---- Publishing -------------------------------------------------------------
+let accounts = [], queueTimer = null;
+const PLAT = { youtube: "YouTube", tiktok: "TikTok", instagram: "Instagram" };
+async function loadAccounts() {
+  accounts = await (await fetch("/api/accounts")).json();
+  $("#accounts").innerHTML = accounts.map((a) => `<div class="acct"><div>${esc(a.label)}
+      <small>${a.connected ? "Connected as " + esc(a.name || "?") : a.configured ? "Not connected"
+        : "Set " + a.env.map(esc).join(" and ") + " to enable"}</small></div>
+      ${a.connected ? `<button data-dis="${a.id}">Disconnect</button>`
+        : a.configured ? `<a href="/api/accounts/${a.id}/connect">Connect</a>` : ""}</div>`).join("");
+  document.querySelectorAll("[data-dis]").forEach((b) => b.onclick = async () => {
+    if (!confirm(`Disconnect ${PLAT[b.dataset.dis]}? Scheduled posts there will fail until you reconnect.`)) return;
+    await fetch(`/api/accounts/${b.dataset.dis}`, { method: "DELETE" }); loadAccounts();
+  });
+}
+function localTime(t) {
+  return new Date(t * 1000).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+async function loadQueue() {
+  clearTimeout(queueTimer);
+  const posts = await (await fetch("/api/schedule")).json();
+  const shown = posts.filter((p) => p.status !== "cancelled").slice(-30);
+  $("#queue").innerHTML = shown.map((p) => `<li><span class="when">${localTime(p.publish_at)}</span>
+      <span>${PLAT[p.platform]}</span><span class="pill ${p.status}">${p.status}</span>
+      <span style="flex:1;color:var(--text)">${esc(p.label)}</span>
+      ${p.url ? `<a href="${esc(p.url)}" target="_blank" rel="noopener">Open</a>` : ""}
+      ${p.status === "scheduled" || p.status === "failed" ? `<button data-cancel="${p.id}" title="Cancel" aria-label="Cancel">✕</button>` : ""}
+      ${p.status === "failed" ? `<button data-retry="${p.id}" title="Retry" aria-label="Retry">↻</button>` : ""}
+      ${p.error && p.status !== "published" ? `<span class="err">${esc(p.error)}</span>` : ""}</li>`).join("")
+    || "<li><span>Nothing scheduled</span></li>";
+  document.querySelectorAll("[data-cancel]").forEach((b) => b.onclick = async () => {
+    await fetch(`/api/schedule/${b.dataset.cancel}`, { method: "DELETE" }); loadQueue(); });
+  document.querySelectorAll("[data-retry]").forEach((b) => b.onclick = async () => {
+    await fetch(`/api/schedule/${b.dataset.retry}/retry`, { method: "POST" }); loadQueue(); });
+  if (posts.some((p) => p.status === "scheduled" || p.status === "publishing")) queueTimer = setTimeout(loadQueue, 15000);
+}
+const sc = { job: null, clips: [] };
+function toLocalInput(d) { const z = new Date(d - d.getTimezoneOffset() * 60000); return z.toISOString().slice(0, 16); }
+function openSchedule(job, clips) {
+  sc.job = job; sc.clips = [...clips].sort((a, b) => b.score - a.score);
+  const multi = sc.clips.length > 1;
+  $("#sc-title").textContent = multi ? `Schedule ${sc.clips.length} clips` : `Schedule “${sc.clips[0].title}”`;
+  const live = accounts.filter((a) => a.connected);
+  $("#sc-plats").innerHTML = accounts.map((a) => `<label class="check" style="margin:0">
+      <input type="checkbox" value="${a.id}" ${a.connected ? "checked" : "disabled"}> ${PLAT[a.id]}</label>`).join("");
+  $("#sc-noacct").textContent = live.length ? "" : "Connect an account in the Publishing panel first.";
+  const next = new Date(); next.setMinutes(0, 0, 0); next.setHours(next.getHours() + 1);
+  $("#sc-at").value = toLocalInput(next);
+  $("#sc-at-label").textContent = multi ? "First post" : "When";
+  $("#sc-every-row").style.display = multi ? "" : "none";
+  $("#sc-single").style.display = multi ? "none" : "";
+  $("#sc-multi-note").style.display = multi ? "" : "none";
+  $("#sc-now").style.display = multi ? "none" : "";
+  if (!multi) {
+    const c = sc.clips[0];
+    $("#sc-title-in").value = c.title;
+    $("#sc-caption").value = `${c.title}\n\n${c.hashtags.map((h) => "#" + h).join(" ")}`;
+  }
+  $("#sc-go").disabled = $("#sc-now").disabled = !live.length;
+  $("#sc-err").textContent = "";
+  $("#sched").classList.add("open");
+}
+function closeSchedule() { $("#sched").classList.remove("open"); }
+async function submitSchedule(now) {
+  $("#sc-err").textContent = "";
+  const platforms = [...document.querySelectorAll("#sc-plats input:checked")].map((i) => i.value);
+  if (!platforms.length) { $("#sc-err").textContent = "Pick at least one platform"; return; }
+  const when = new Date($("#sc-at").value);
+  if (!now && isNaN(when)) { $("#sc-err").textContent = "Pick a date and time"; return; }
+  const body = { job_id: sc.job.id, clips: sc.clips.map(cid), platforms,
+                 publish_at: now ? null : when.toISOString(), every_hours: +$("#sc-every").value || 0 };
+  if (sc.clips.length === 1) { body.caption = $("#sc-caption").value; body.title = $("#sc-title-in").value; }
+  const r = await fetch("/api/schedule", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await r.json();
+  if (!r.ok) { $("#sc-err").textContent = typeof data.detail === "string" ? data.detail : "Check the form"; return; }
+  closeSchedule(); loadQueue();
+}
+$("#sc-go").onclick = () => submitSchedule(false);
+$("#sc-now").onclick = () => submitSchedule(true);
+$("#sc-cancel").onclick = closeSchedule;
+$("#sched").addEventListener("click", (e) => { if (e.target.id === "sched") closeSchedule(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeSchedule(); });
+loadAccounts(); loadQueue();
 
 // ---- Media library --------------------------------------------------------
 let library = { broll: [], music: [], moods: [], pexels: false };

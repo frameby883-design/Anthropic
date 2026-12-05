@@ -16,6 +16,8 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "serve":
         return serve(argv[1:])
+    if argv and argv[0] == "publish-due":
+        return publish_due(argv[1:])
 
     d = ClipSettings()
     p = argparse.ArgumentParser(prog="clipper", description="Turn a long video into short vertical clips.")
@@ -86,6 +88,18 @@ def main(argv: list[str] | None = None) -> int:
     for c in manifest["clips"]:
         print(f"  {c['score']:>3}  {c['duration']:5.1f}s  [{c['layout']}]  {c['title']}\n       {out / c['video']}")
     return 0
+
+
+def publish_due(argv: list[str]) -> int:
+    """Publish scheduled posts that are due (for cron, when the web server isn't running)."""
+    argparse.ArgumentParser(prog="clipper publish-due", description=publish_due.__doc__).parse_args(argv)
+    from . import publish
+    posts = publish.run_due(DATA_DIR / "jobs")
+    for p in posts:
+        print(f"  {p['status']:<10} {p['platform']:<9} {p['label']}  {p.get('url') or p.get('error') or ''}")
+    if not posts:
+        print("Nothing is due.")
+    return 1 if any(p["status"] == "failed" for p in posts) else 0
 
 
 def serve(argv: list[str]) -> int:
