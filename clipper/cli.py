@@ -1,0 +1,61 @@
+"""Command line: `python -m clipper VIDEO_OR_URL [options]` or `python -m clipper serve`."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import sys
+from pathlib import Path
+
+from .config import DATA_DIR, ClipSettings
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "serve":
+        return serve(argv[1:])
+
+    d = ClipSettings()
+    p = argparse.ArgumentParser(prog="clipper", description="Turn a long video into short vertical clips.")
+    p.add_argument("source", help="Path to a video file, or a URL (YouTube etc.)")
+    p.add_argument("-o", "--out", type=Path, help="Output folder (default: data/jobs/<hash>)")
+    p.add_argument("-n", "--num-clips", type=int, default=d.num_clips)
+    p.add_argument("--min", dest="min_duration", type=float, default=d.min_duration, help="Min clip length (s)")
+    p.add_argument("--max", dest="max_duration", type=float, default=d.max_duration, help="Max clip length (s)")
+    p.add_argument("--whisper-model", default=d.whisper_model, help="tiny, base, small, medium, large-v3")
+    p.add_argument("--language", default=None, help="Spoken language code, e.g. en (default: detect)")
+    p.add_argument("--prompt", dest="extra_instructions", default="", help="Extra direction for picking clips")
+    p.add_argument("--no-reframe", action="store_true", help="Centre crop instead of following faces")
+    p.add_argument("--no-captions", action="store_true")
+    p.add_argument("--font", dest="caption_font", default=d.caption_font)
+    p.add_argument("--highlight", dest="caption_highlight", default=d.caption_highlight, help="Active-word colour")
+    a = p.parse_args(argv)
+
+    settings = ClipSettings(
+        num_clips=a.num_clips, min_duration=a.min_duration, max_duration=a.max_duration,
+        whisper_model=a.whisper_model, language=a.language, extra_instructions=a.extra_instructions,
+        reframe=not a.no_reframe, captions=not a.no_captions,
+        caption_font=a.caption_font, caption_highlight=a.caption_highlight,
+    )
+    out = a.out or DATA_DIR / "jobs" / hashlib.sha1(a.source.encode()).hexdigest()[:12]
+
+    from .pipeline import run
+
+    def progress(msg: str, frac: float) -> None:
+        print(f"\r[{frac * 100:5.1f}%] {msg:<45}", end="", flush=True)
+
+    manifest = run(a.source, out, settings, progress)
+    print()
+    for c in manifest["clips"]:
+        print(f"  {c['score']:>3}  {c['duration']:5.1f}s  {c['title']}\n       {out / c['video']}")
+    return 0
+
+
+def serve(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="clipper serve")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8000)
+    a = p.parse_args(argv)
+    import uvicorn
+    uvicorn.run("clipper.server:app", host=a.host, port=a.port)
+    return 0

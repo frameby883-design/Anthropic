@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clipper</title>
+<style>
+  :root {
+    --bg: #0e0f13; --panel: #171920; --line: #262933; --text: #eceef3; --muted: #9aa0ad;
+    --accent: #ffe600; --good: #3ddc84; --mid: #f5b942; --low: #ef6b6b;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 Inter, system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 20px 32px; border-bottom: 1px solid var(--line); display: flex; align-items: baseline; gap: 12px; }
+  header h1 { margin: 0; font-size: 20px; letter-spacing: -0.02em; }
+  header span { color: var(--muted); font-size: 14px; }
+  main { display: grid; grid-template-columns: 340px 1fr; gap: 24px; padding: 24px 32px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 12px; }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 12px 0 4px; }
+  input, textarea, select { width: 100%; background: #0f1116; color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 9px 10px; font: inherit; }
+  textarea { resize: vertical; min-height: 60px; }
+  .row { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  .check { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 14px; margin-top: 10px; }
+  .check input { width: auto; }
+  .or { text-align: center; color: var(--muted); font-size: 12px; margin: 10px 0 0; }
+  button { cursor: pointer; border: 0; border-radius: 8px; font: inherit; font-weight: 600; }
+  .primary { width: 100%; margin-top: 16px; padding: 11px; background: var(--accent); color: #111; }
+  .primary:disabled { opacity: .5; cursor: default; }
+  .error { color: var(--low); font-size: 13px; margin-top: 8px; min-height: 1em; }
+  .jobs { margin-top: 18px; display: flex; flex-direction: column; gap: 6px; }
+  .job { padding: 10px; border-radius: 8px; border: 1px solid var(--line); cursor: pointer; font-size: 13px; }
+  .job.active { border-color: var(--accent); }
+  .job .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .job .meta { color: var(--muted); font-size: 12px; }
+  .bar { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; margin-top: 6px; }
+  .bar div { height: 100%; background: var(--accent); transition: width .4s; }
+  .empty { color: var(--muted); text-align: center; padding: 80px 20px; }
+  .status { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 18px; }
+  .clip { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; }
+  .clip video { width: 100%; aspect-ratio: 9/16; background: #000; display: block; }
+  .clip .body { padding: 12px; display: flex; flex-direction: column; gap: 6px; flex: 1; }
+  .clip .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .score { font-weight: 700; font-size: 13px; padding: 2px 8px; border-radius: 999px; color: #111; }
+  .clip .title { font-weight: 600; }
+  .clip .reason { color: var(--muted); font-size: 13px; }
+  .tags { color: var(--accent); font-size: 12px; }
+  .actions { display: flex; gap: 8px; margin-top: auto; padding-top: 8px; }
+  .actions a, .actions button { flex: 1; text-align: center; padding: 8px; font-size: 13px; text-decoration: none;
+    background: #23262f; color: var(--text); border-radius: 8px; font-weight: 600; }
+</style>
+</head>
+<body>
+<header><h1>Clipper</h1><span>Long video in, short vertical clips out</span></header>
+<main>
+  <section>
+    <form class="panel" id="form">
+      <h2>New project</h2>
+      <label for="url">Video link</label>
+      <input id="url" name="url" type="url" placeholder="https://youtube.com/watch?v=…">
+      <p class="or">or</p>
+      <label for="file">Upload a file</label>
+      <input id="file" name="file" type="file" accept="video/*">
+      <div class="row">
+        <div><label for="num">Clips</label><input id="num" name="num_clips" type="number" min="1" max="20" value="5"></div>
+        <div><label for="min">Min (s)</label><input id="min" name="min_duration" type="number" min="5" max="170" value="20"></div>
+        <div><label for="max">Max (s)</label><input id="max" name="max_duration" type="number" min="10" max="180" value="60"></div>
+      </div>
+      <label for="prompt">What to look for (optional)</label>
+      <textarea id="prompt" name="prompt" placeholder="e.g. funny moments, or tips about fundraising"></textarea>
+      <label class="check"><input type="checkbox" name="captions" checked> Animated captions</label>
+      <label class="check"><input type="checkbox" name="reframe" checked> Follow faces when cropping</label>
+      <label for="hl">Caption highlight colour</label>
+      <input id="hl" name="caption_highlight" type="color" value="#ffe600" style="height:38px;padding:4px">
+      <button class="primary" id="submit" type="submit">Get clips</button>
+      <div class="error" id="err"></div>
+    </form>
+    <div class="jobs" id="jobs"></div>
+  </section>
+  <section id="view"><div class="empty">Add a video to get started. Clips appear here.</div></section>
+</main>
+<script>
+const $ = (s) => document.querySelector(s);
+let current = null, timer = null;
+
+function esc(s) { const d = document.createElement("div"); d.textContent = s ?? ""; return d.innerHTML; }
+function scoreColor(s) { return s >= 80 ? "var(--good)" : s >= 60 ? "var(--mid)" : "var(--low)"; }
+function fileUrl(job, p) { return `/api/jobs/${job.id}/files/${p}`; }
+
+$("#form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("#err").textContent = "";
+  const fd = new FormData(e.target);
+  for (const k of ["captions", "reframe"]) fd.set(k, e.target[k].checked ? "true" : "false");
+  if (!fd.get("file")?.name) fd.delete("file");
+  $("#submit").disabled = true;
+  try {
+    const r = await fetch("/api/jobs", { method: "POST", body: fd });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || "Something went wrong");
+    e.target.reset();
+    current = data.id;
+    await refresh();
+  } catch (err) { $("#err").textContent = err.message; }
+  finally { $("#submit").disabled = false; }
+});
+
+async function refresh() {
+  const jobs = await (await fetch("/api/jobs")).json();
+  if (!current && jobs.length) current = jobs[0].id;
+  $("#jobs").innerHTML = jobs.map((j) => `
+    <div class="job ${j.id === current ? "active" : ""}" data-id="${j.id}">
+      <div class="name">${esc(j.label)}</div>
+      <div class="meta">${j.status === "done" ? `${j.clips.length} clips` : esc(j.stage)}</div>
+      ${j.status === "running" || j.status === "queued" ? `<div class="bar"><div style="width:${j.progress * 100}%"></div></div>` : ""}
+    </div>`).join("");
+  document.querySelectorAll(".job").forEach((el) => el.onclick = () => { current = el.dataset.id; refresh(); });
+  const job = jobs.find((j) => j.id === current);
+  if (job) render(job);
+  clearTimeout(timer);
+  if (jobs.some((j) => j.status === "running" || j.status === "queued")) timer = setTimeout(refresh, 2000);
+}
+
+let rendered = null;
+function render(job) {
+  const key = job.id + job.status + job.stage;
+  if (rendered === key) return;
+  rendered = key;
+  if (job.status === "error") {
+    $("#view").innerHTML = `<div class="panel"><h2>Failed</h2><p>${esc(job.error)}</p></div>`;
+  } else if (job.status !== "done") {
+    $("#view").innerHTML = `<div class="panel"><h2>${esc(job.stage)}</h2>
+      <div class="bar"><div style="width:${job.progress * 100}%"></div></div>
+      <p style="color:var(--muted);font-size:13px">Transcription runs on this machine and can take a while for long videos.</p></div>`;
+  } else {
+    $("#view").innerHTML = `<div class="status"><h2 style="margin:0">${job.clips.length} clips · ${esc(job.label)}</h2></div>
+    <div class="grid">${job.clips.map((c, i) => `
+      <article class="clip">
+        <video src="${fileUrl(job, c.video)}" poster="${c.thumbnail ? fileUrl(job, c.thumbnail) : ""}" controls preload="none" playsinline></video>
+        <div class="body">
+          <div class="top"><span class="score" style="background:${scoreColor(c.score)}">${c.score}</span>
+            <span style="color:var(--muted);font-size:12px">${c.duration.toFixed(0)}s · ${fmt(c.start)}–${fmt(c.end)}</span></div>
+          <div class="title">${esc(c.title)}</div>
+          <div class="reason">${esc(c.reason)}</div>
+          <div class="tags">${c.hashtags.map((h) => "#" + esc(h)).join(" ")}</div>
+          <div class="actions">
+            <a href="${fileUrl(job, c.video)}" download="${esc(c.title).replace(/[^\w -]/g, "")}.mp4">Download</a>
+            <button data-i="${i}" class="copy">Copy caption</button>
+          </div>
+        </div>
+      </article>`).join("")}</div>`;
+    document.querySelectorAll(".copy").forEach((b) => b.onclick = () => {
+      const c = job.clips[b.dataset.i];
+      navigator.clipboard.writeText(`${c.title}\n\n${c.hashtags.map((h) => "#" + h).join(" ")}`);
+      b.textContent = "Copied"; setTimeout(() => b.textContent = "Copy caption", 1500);
+    });
+  }
+}
+function fmt(t) { const m = Math.floor(t / 60), s = Math.floor(t % 60); return `${m}:${String(s).padStart(2, "0")}`; }
+refresh();
+</script>
+</body>
+</html>

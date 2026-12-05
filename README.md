@@ -1,1 +1,80 @@
-# Anthropic
+# Clipper
+
+Turn a long video (podcast, interview, talk, stream) into short vertical clips
+ready for TikTok, YouTube Shorts and Reels, in the spirit of tools like Opus Clip.
+
+**Pipeline**
+
+1. **Ingest**: a local file or a URL (downloaded with yt-dlp).
+2. **Transcribe**: [faster-whisper](https://github.com/SYSTRAN/faster-whisper) runs locally and gives word-level timestamps (it uses a GPU if one is available).
+3. **Pick highlights**: Claude reads the timestamped transcript and returns the best self-contained moments as structured JSON, each with a title, hook, viral score (0-100), reason and hashtags. Clip edges are then snapped to word boundaries, and overlapping clips are dropped.
+4. **Reframe**: OpenCV's YuNet face detector samples about 5 frames per second, and a virtual camera follows the main speaker into a 9:16 crop. A dead zone and easing keep it from jittering. If no face is found, it falls back to a centre crop.
+5. **Captions**: animated word-by-word captions, with the spoken word highlighted, are burned in through an ASS subtitle file.
+6. **Output**: 1080x1920 H.264 MP4s plus thumbnails and a `clips.json` manifest.
+
+## Setup
+
+You need Python 3.10+ and ffmpeg (built with libass, which most builds include).
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+```
+
+```bash
+pip install -r requirements.txt
+```
+
+Claude credentials: `ant auth login` (or set `ANTHROPIC_API_KEY`).
+
+The first run downloads the Whisper model (from Hugging Face) and the face model
+(from the OpenCV model zoo on GitHub) into `data/models/`.
+
+## Use it
+
+Web app (upload or paste a link, watch progress, then preview, download and copy captions):
+
+```bash
+python -m clipper serve
+```
+
+Then open http://127.0.0.1:8000.
+
+Command line:
+
+```bash
+python -m clipper "https://www.youtube.com/watch?v=..." -n 5 --min 20 --max 60 --prompt "focus on the funniest moments"
+```
+
+Run `python -m clipper --help` for every option: Whisper model size, language, font, highlight colour, `--no-reframe` and `--no-captions`.
+
+Environment variables: `CLIPPER_DATA_DIR`, `CLIPPER_MODELS_DIR`, `CLIPPER_WHISPER_MODEL`, `CLIPPER_CLAUDE_MODEL`.
+
+## Tests
+
+```bash
+python -m pytest -q
+```
+
+The tests replace Whisper and Claude with fakes, so they need no network access
+or API key. Rendering, captions and camera tracking all run for real.
+
+## Layout
+
+| File | Role |
+|---|---|
+| `clipper/ingest.py` | Download and probe the source |
+| `clipper/transcribe.py` | faster-whisper transcription with word timestamps (cached per job) |
+| `clipper/highlights.py` | Claude prompt, structured output and clip refinement |
+| `clipper/reframe.py` | Face detection and the smoothed virtual camera |
+| `clipper/captions.py` | ASS karaoke-style captions |
+| `clipper/render.py` | Cut, crop, burn captions, encode |
+| `clipper/pipeline.py` | Runs the stages end to end |
+| `clipper/server.py`, `static/index.html` | Web app and job queue |
+
+## Roadmap ideas
+
+- Split-screen layout when two speakers are on camera; active-speaker detection from lip movement or audio diarization
+- A clip editor in the UI: adjust start and end, edit caption text, choose a style preset
+- Emoji and keyword emphasis in captions, B-roll, and music beds
+- Scheduled publishing to TikTok, YouTube and Instagram
+- A GPU worker queue (Redis or Celery) and object storage for multiple users
